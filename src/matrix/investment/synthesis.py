@@ -124,9 +124,11 @@ def execute(value: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("archived request binding changed")
     payload = json.loads(body)
-    if auth.get("advice_protocol"):
-        if payload["tools"][0]["function"]["parameters"]["properties"]["packet_hash"] != {"const": prepared["decision_facts_hash"]}:
-            raise ValueError("advice schema changed its frozen packet")
+    schema = payload["tools"][0]["function"]["parameters"]
+    if (set(schema["properties"]) != {"answers", "unheld", "held"}
+            or set(schema["required"]) != {"answers", "unheld", "held"}
+            or len(prepared.get("decision_facts_hash", "")) != 64):
+        raise ValueError("advice metadata must remain owned by the admitted request")
     if (
         payload["model"] != auth["model"]
         or payload["max_tokens"] != auth["max_output_tokens"]
