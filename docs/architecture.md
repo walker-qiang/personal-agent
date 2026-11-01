@@ -11,6 +11,10 @@ Project Matrix 是一个基于"岗位制"设计的通用 Agent 底座，首个�
 Application/Adapter 层可从配置的 `personal-assets` 路径只读加载 Skills、RAG
 文档和启动时 Memory projection，但不直接修改 Vault，也不执行 Vault Git。
 
+当前另有由 OS 授权的 `matrix.investment.synthesis` 子进程入口。它消费 Go 内核准备的
+冻结事实和版本化建议契约，只负责一次模型综合传输，不把研究方法、计算和写入职责
+放入通用 Runtime。2026-11-01 源码基线为 OS `291f326`（内核 v28）、Agent `97e7165`。
+
 ## 整体架构
 
 ```
@@ -123,6 +127,18 @@ personal-os Agent Gateway
 这是一个受控的数据回调，不是 Runtime Core 对 `personal-os` 的领域依赖。
 Tool Provider 只能执行请求中声明的工具，不能重新启动同一个 Agent operation，
 也不能绕过 Runtime approval、personal-os API 或 AssetStore。
+
+上述图描述通用聊天与工具回调。方法驱动投资研究使用另一条显式链路：
+
+```text
+personal-os ReviewService / Go researchengine
+    -> matrix.investment.synthesis prepare|execute（受控 Python 子进程）
+        -> 单次授权的 DeepSeek 请求
+    -> Go 校验、原始回复/用量保全、API-owned AssetStore 归档
+```
+
+两条链路都不允许 Agent 直接修改 Vault。子进程入口不自行取数或调度，不共享通用
+聊天的模型循环；恢复和是否允许本地重验由 OS 的冻结快照与授权规则判定。
 
 ## 关键设计决策
 
@@ -277,7 +293,10 @@ Runtime 管理的 Agent、ReAct 兼容入口和 Skill 入口均启用严格分�
 - 同一 session 的多个 DAG waiting operation 可由一次 `/chat/confirm` 批量恢复；
   请求必须显式携带 `approval_set_id` 和逐条 `decisions`，ApprovalSet 负责聚合审批状态和幂等决定。
 - Agent-as-Tool 的递归深度控制仍属于应用层；每次嵌套委派创建独立的非 top-level Runtime operation，避免与父操作共享可变执行快照。
-- 当前建设阶段 Runtime SQLite 只承载可丢弃的运行态；schema 变化允许重建 Runtime 自有表，不为历史 operation 保留兼容复制逻辑。`personal-assets` 不受影响。
+- Runtime SQLite 中的会话、operation、审批、effect、工具结果和检查点可能不可重建，
+  在完成受控归档前不得按缓存清理，schema 变化也不是删除授权。内存 DebugTrace 与
+  持久化 Trace/审计数据库分开处理；定制数据路径须加入实际保全范围。盘点、备份、
+  复验与隔离恢复边界见[运行态数据保全与恢复](../../docs/runtime-data-lifecycle.md)。
 
 #### Runtime 真流式事件链路
 
@@ -558,29 +577,24 @@ PUT/POST/DELETE mutation 由 `personal-os` 执行 durable write；本服务只�
 | `/memory/lessons` | GET | 查询跨会话经验教训 |
 | `/memory/lessons/{id}` | DELETE | 删除经验教训 |
 
-### 投研（股票与基金 V3）
+### 投研综合契约与保全
 
-| 路径 | 方法 | 功能 |
-|------|------|------|
-| `/api/research/investment.v3/capabilities` | GET | V3 股票与基金能力、模型和预算上限 |
-| `/api/research/investment.v3` | POST | 结构化研究；`object_type=stock|fund`，缺少预算时失败关闭 |
-| `/api/research/stock.v3` | POST | 旧股票 V3 客户端兼容入口，不接受基金，不作为当前 App 入口 |
+旧 V3 研究 HTTP 路由已退出，不属于本服务的现行端点。新提交和当前报告读取由
+OS 的 `/api/investment/research/core/requests` 与 `/api/investment/research/core/state`
+提供；本仓 `investment/` 消费可信能力包、冻结事实和外部授权。
 
-两类标的复用研究回合、证据片段、预算和修复流程。基金启用底层暴露、成本效率、
-跟踪表现与交易条件视角，不使用公司财务判断字段。产品登记摘要标记为未核验上下文，
-不替代官方证据。默认拒绝含持仓的请求，只有计划明确 `include_portfolio=true` 才接收
-最小持仓 DTO。模型无文件写入或交易权限，结果仍由 `personal-os` 校验和受控写回。
-预算沿用现有 `MATRIX_STOCK_V3_*` 配置，股票与基金共享同一组执行上限。
+当前 `investment-advice-v6` 要求绑定研究/标的/方法/上下文及事实摘要；程序拥有金融
+数值、估值、方法适用性和买入限制，模型只解释经营依据与行动取舍。股票、指数基金、
+主动基金使用不同方法和提示输入，不能将基金倍数参考解释为完整内在价值。
+当前新研究不接收个人持仓，不授权文件写入或交易。
 
-质量增强采用 `paragraph-v2` 选段：PDF 短行按连续原文字符区间组合，按问题相关性
-排序并跨资料分配预算；片段 ID、字符位置和原文精确子串由应用层生成，模型不生成
-引文正文。报告期单独传递，API 接收后将引用定位回完整原件的字节位置及可用页码。
-入选量仍受已确认预算约束，空正文且没有核验数值时不调用模型。
+模型请求先精确计量并校验 tokenizer、授权对象及预算，最多一次综合；原始请求、
+回复和用量由 OS 保全，响应未知时不自动重发。已结清回复的本地重验、归档失败恢复
+与新收费请求分开，失败记录不覆盖或改写为成功。
 
-增强计划要求对 Scope 中每条判断返回 `claim_checks`；支持/削弱必须引用有效来源，
-仍未解决时必须给出包含字段、资料位置和完成标准的 `next_step`。API 独立复核范围、
-引用和当前判断，不把模型自报完成视为核验成功。结果增加选段规模诊断，历史旧回合
-不自动升级为已核验。空持仓上下文表示未提供/未授权，不能解释为用户没有持仓。
+当前方法与验证边界见[研究缺口处理](../../personal-os/docs/research-gap-resolution.md)。
+六样本真实调用的内容审查尚未全部通过，本轮能力和部署工程检查也不替代真实建议
+有用性验收；历史 V3 设计及旧验收记录只保留其阶段语境。
 
 ### 认证
 

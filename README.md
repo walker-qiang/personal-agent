@@ -11,6 +11,10 @@ Application/Adapter 层可从配置的 `personal-assets` 路径只读加载 Skil
 文档和启动时 Memory projection；`personal-agent` 不直接修改 Vault，也不对
 Vault 执行 Git 操作。
 
+方法驱动投研还有独立的受控子进程入口：OS 调用 `matrix.investment.synthesis`
+消费冻结事实与授权、最多综合一次。它不经过通用聊天的 LangGraph/Runtime 调度，
+也不持有金融计算、资料补查和归档职责。
+
 ## 架构
 
 ```
@@ -29,6 +33,7 @@ personal-agent/                     # 独立 Git 仓库
 │   ├── context/                    # 上下文管理（DataBus、Compaction、Budget）
 │   ├── evaluation/                 # 评估框架（Eval runner、baseline、metrics）
 │   ├── guardrails/                 # 安全护栏（输入/输出/间接注入/隐私/Tool）
+│   ├── investment/                 # OS 授权的契约校验与单次模型综合传输
 │   ├── llm/                        # LLM 客户端（DeepSeek；Agnes 用于媒体生成）
 │   ├── memory/                     # 记忆演化（MemoryEvolution 4 阶段管线）
 │   ├── observability/              # 可观测性（SQLite Trace、OTel）
@@ -139,19 +144,23 @@ cp .env.example .env
 | `/memory/lessons` | GET | 查询跨会话经验教训 |
 | `/memory/lessons/{id}` | DELETE | 删除经验教训 |
 
-### 投研（股票与基金 V3）
+### 投研综合（由 personal-os 授权）
 
-| 端点 | 方法 | 说明 |
-|------|------|------|
-| `/api/research/investment.v3/capabilities` | GET | 股票与基金 V3 协议能力、模型与预算上限（`supported`/`model`/`limits`） |
-| `/api/research/investment.v3` | POST | 统一结构化研究（`plan`/`context`/`documents`），支持 `object_type=stock|fund`；预算缺失时失败关闭 |
-| `/api/research/stock.v3/capabilities` | GET | 旧股票 V3 客户端的能力兼容入口 |
-| `/api/research/stock.v3` | POST | 旧股票 V3 客户端兼容入口，不接受基金，不作为当前 App 入口 |
+股票与基金的新请求由 `personal-os /api/investment/research/core/requests` 统一接收。
+Go 方法驱动内核拥有身份核验、资料、公式、预算、恢复和归档；Agent 提供
+`python -m matrix.investment.synthesis inspect|prepare|execute` 的受控传输，不提供旧 V3 HTTP 研究路由。
+`inspect` 离线核验可信契约和 `deepseek-recipe==0.2.0` 依赖，返回实际 CLI 构建身份；
+它不读取凭据、tokenizer 或调用模型。新机器的研究环境需安装 `[mcp,research]` extra，
+可通过 `personal-os/tools/setup-mac.py --install` 初始化。
+`prepare` 校验请求/事实/契约/授权绑定并计算精确输入预算，`execute` 只发送一次
+已授权模型请求，原始回执交回 OS 保存；未知结果不自动重试或修复。
 
-研究由 `personal-os` 的主动操作及不可变计划驱动，Agent 不自行调度全池研究。
-两阶段综合、至多一次修复和所有恢复均受同一资料权限、范围与预算限制。最新引用修复的
-离线验证不等于真实模型复查已经成功，详见
-[引用校验修复记录](docs/plans/2026-10-18-research-reference-repair.md)。
+2026-11-01 源码基线为 OS `291f326`（内核 v28）、Agent `97e7165`，建议协议为 v6。
+只消费程序提供的事实、价格、计算和限制，模型负责定性解释及行动取舍；新研究不发送
+个人持仓数据、不执行交易、不直接写 Vault。已登记方法与已适配市场是不同覆盖边界。
+工程检查、零模型回放和真实建议有用性分别验收；六样本内容审查未全部通过，
+本轮工程改进的验收尚待统一收口。当前边界见
+[方法与缺口处理](../personal-os/docs/research-gap-resolution.md)；旧引用修复与 V3 记录仅作历史追溯。
 
 ### 其他
 
@@ -191,6 +200,9 @@ cp .env.example .env
 - Skills、RAG 和启动时 Memory projection 可只读访问 `personal-assets`；所有
   durable mutation 仍由 `personal-os` API 和 AssetStore 执行。
 - Runtime SQLite 保存可恢复运行态，不是 finance facts 或 broader knowledge 的事实源。
+- 会话、检查点、审批、effect、模型/工具原始结果、授权和审计等可能不可重建，不能按普通
+  缓存清理。现有保全工具只覆盖声明路径，定制路径需 `--extra`，具体见
+  [运行态数据保全与恢复](../docs/runtime-data-lifecycle.md)。
 
 ## 开发
 

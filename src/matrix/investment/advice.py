@@ -116,6 +116,26 @@ def packet_hash(packet: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def validate_advice_contract(
+    capabilities: ResearchCapabilities, *, expected_advice_digest: str,
+) -> dict[str, Any]:
+    """Validate the same trusted bundle for inspection and actual preparation."""
+    bundle = json.loads(capabilities.payload_json)["advice_contract"]
+    if (
+        set(bundle) != {"version", "sha256", "schema_json"}
+        or bundle["version"] != VERSION
+        or hashlib.sha256(bundle["schema_json"].encode()).hexdigest() != expected_advice_digest
+        or bundle["sha256"] != expected_advice_digest
+    ):
+        raise ValueError("advice contract differs from the trusted OS capability digest")
+    schema = json.loads(bundle["schema_json"])
+    if schema.get("$id") != SCHEMA_ID or schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
+        raise ValueError("advice schema identity or dialect is unsupported")
+    _local_references_only(schema, root=True)
+    Draft202012Validator.check_schema(schema)
+    return schema
+
+
 @dataclass(frozen=True)
 class AdviceInputs:
     capabilities: ResearchCapabilities
@@ -130,18 +150,7 @@ class AdviceInputs:
     ) -> AdviceInputs:
         caps = json.loads(capabilities.payload_json)
         bundle = caps["advice_contract"]
-        if (
-            set(bundle) != {"version", "sha256", "schema_json"}
-            or bundle["version"] != VERSION
-            or hashlib.sha256(bundle["schema_json"].encode()).hexdigest() != expected_advice_digest
-            or bundle["sha256"] != expected_advice_digest
-        ):
-            raise ValueError("advice contract differs from the trusted OS capability digest")
-        schema = json.loads(bundle["schema_json"])
-        if schema.get("$id") != SCHEMA_ID or schema.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
-            raise ValueError("advice schema identity or dialect is unsupported")
-        _local_references_only(schema, root=True)
-        Draft202012Validator.check_schema(schema)
+        schema = validate_advice_contract(capabilities, expected_advice_digest=expected_advice_digest)
         validation = {**schema, "$ref": "#/$defs/DecisionFacts"}
         Draft202012Validator(validation, format_checker=FormatChecker()).validate(packet)
         capabilities.contract.validate("Instrument", packet["instrument"])

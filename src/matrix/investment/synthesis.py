@@ -9,7 +9,7 @@ import sys
 from typing import Any
 
 from .analysis import AnalysisInputs
-from .advice import AdviceInputs, VERSION as ADVICE_VERSION
+from .advice import AdviceInputs, VERSION as ADVICE_VERSION, validate_advice_contract
 from .preparation import ResearchCapabilities
 from ..llm.deepseek import DeepSeekClient
 from ..llm.http import post_json_raw_once
@@ -19,12 +19,48 @@ ENDPOINT = "https://api.deepseek.com/chat/completions"
 ENCODING_VERSION = "deepseek-recipe:0.2.0:DeepseekV41Encoding"
 
 
+class ResearchRuntimeUnavailableError(RuntimeError):
+    """A required local research dependency cannot be imported."""
+
+
 def _digest(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
 
 
 def _encoded(value: Any) -> bytes:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def inspect(value: dict[str, Any]) -> dict[str, Any]:
+    """Inspect trusted OS contracts without credentials, tokenizer I/O or a model."""
+    from ..build_info import BUILD_SHA
+
+    caps = value["capabilities"]
+    capabilities = ResearchCapabilities.from_payload(
+        caps, expected_contract_digest=caps["contract"]["sha256"],
+    )
+    validate_advice_contract(
+        capabilities, expected_advice_digest=caps["advice_contract"]["sha256"],
+    )
+    if caps["advice_protocol"]["version"] != ADVICE_VERSION:
+        raise ValueError("unsupported advice protocol")
+    try:
+        import deepseek_recipe as recipe
+    except Exception as exc:
+        raise ResearchRuntimeUnavailableError(
+            "无法导入 deepseek-recipe；请在 personal-os 执行 python3 tools/setup-mac.py --install，"
+            "为研究解释器安装 personal-agent 的 research extra。"
+        ) from exc
+    if getattr(recipe, "__version__", None) != "0.2.0":
+        raise ValueError("research requires the approved deepseek-recipe==0.2.0 encoding")
+    return {
+        "ok": True, "build_sha": BUILD_SHA,
+        "core_contract_version": caps["contract"]["version"],
+        "core_contract_digest": capabilities.contract.digest,
+        "advice_protocol": ADVICE_VERSION,
+        "advice_contract_digest": caps["advice_contract"]["sha256"],
+        "encoding_version": ENCODING_VERSION,
+    }
 
 
 def count_input(payload: dict[str, Any], tokenizer_path: str, expected_hash: str) -> int:
@@ -154,10 +190,19 @@ def execute(value: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> None:
-    if len(sys.argv) != 2 or sys.argv[1] not in ("prepare", "execute"):
-        raise ValueError("choose prepare or execute; authorization is supplied by OS")
+    if len(sys.argv) != 2 or sys.argv[1] not in ("inspect", "prepare", "execute"):
+        raise ValueError("choose inspect, prepare or execute; authorization is supplied by OS")
     value = json.load(sys.stdin)
-    result = prepare(value) if sys.argv[1] == "prepare" else execute(value)
+    if sys.argv[1] == "inspect":
+        try:
+            result = inspect(value)
+        except ResearchRuntimeUnavailableError as exc:
+            result = {"ok": False, "reason_code": "research_runtime_unavailable", "message": str(exc)}
+        except Exception:
+            # Contract failures must not expose supplied content or local secrets.
+            result = {"ok": False, "reason_code": "research_runtime_incompatible"}
+    else:
+        result = prepare(value) if sys.argv[1] == "prepare" else execute(value)
     sys.stdout.buffer.write(_encoded(result))
 
 
