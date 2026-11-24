@@ -4,9 +4,104 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from .preparation import PreparedResearchInputs, ResearchCapabilities
+
+if TYPE_CHECKING:
+    from .advice import AdviceInputs
+
+
+class AdviceAdmissionError(ValueError):
+    """A safe, finite reason for rejecting a scoped Advice preparation."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _validate_advice_scope(context: dict[str, Any], advice: AdviceInputs) -> None:
+    """Bind an already validated OS fact packet; do not reimplement OS readiness."""
+    packet = json.loads(advice.payload_json)
+    permission = context["plan"]["permission"]
+    if (permission["include_portfolio"] or not permission["external_facts"]
+            or not permission["external_excerpt"]):
+        raise AdviceAdmissionError("authorization_invalid")
+    if (
+        packet["source_context_hash"] != context["context_hash"]
+        or packet["instrument"] != context["instrument"]
+        or packet["method_id"] != context["method"]["method_id"]
+        or packet["as_of"] != context["as_of"]
+        or packet["source_mode"] != context["source_mode"]
+        or context["source_mode"] != "public_retrieval"
+    ):
+        raise AdviceAdmissionError("scope_mismatch")
+    sources = {item["evidence_id"]: item for item in context["evidence"]}
+    instrument = context["instrument"]
+    # The Instrument contract also permits trusted registered identity refs
+    # outside this excerpt snapshot. OS owns their resolution and readiness.
+    if (
+        packet["readiness"] == "blocked" or instrument["classification_status"] != "confirmed"
+        or not instrument["source_refs"]
+        or any(instrument["instrument_id"] not in sources[ref]["instrument_ids"]
+               or any(sources[ref][key] != "verified"
+               for key in ("authenticity", "integrity", "subject_match"))
+               for ref in instrument["source_refs"] if ref in sources)
+    ):
+        raise AdviceAdmissionError("context_blocked")
+    known = set(sources)
+    observations = list(context["observations"])
+    for calculation in context["calculations"]:
+        if calculation["instrument_id"] != instrument["instrument_id"]:
+            raise AdviceAdmissionError("scope_mismatch")
+        known.add(calculation["calculation_id"])
+        observations.extend(calculation["outputs"])
+    if any(item["evidence_ref"] not in sources for item in context["excerpts"]):
+        raise AdviceAdmissionError("scope_mismatch")
+    for observation in observations:
+        if (observation["instrument_id"] != instrument["instrument_id"]
+                or not set(observation["evidence_refs"]) <= sources.keys()):
+            raise AdviceAdmissionError("scope_mismatch")
+        known.add(observation["observation_id"])
+    valuation = context.get("valuation") or {}
+    for owner in [valuation.get("policy") or {}, *valuation.get("rules", [])]:
+        known.update(item["assumption_id"] for item in owner.get("assumptions", []))
+    known.update(item["series_id"] for item in valuation.get("series", []))
+    known.update(item["capital_fact_id"] for item in valuation.get("capital_facts", []))
+    if any(not set(fact["source_refs"]) <= known for fact in packet["facts"]):
+        raise AdviceAdmissionError("scope_mismatch")
+    if any(gap not in packet["gaps"] for gap in context["gaps"]):
+        raise AdviceAdmissionError("scope_mismatch")
+    coverage = packet.get("coverage")
+    if coverage is None:
+        # An archived/legacy packet gains no partial admission from this entry.
+        if any(gap["blocking"] for gap in context["gaps"] + packet["gaps"]):
+            raise AdviceAdmissionError("context_blocked")
+        return
+    questions, covered = packet["questions"], coverage["questions"]
+    gap_ids = {gap["gap_id"] for gap in packet["gaps"]}
+    if (
+        coverage["version"] != "research-coverage-v1"
+        or [item["question_id"] for item in questions] != [item["question_id"] for item in covered]
+        or any(set(question["refs"]) != set(status["refs"])
+               or not set(status["gap_ids"]) <= gap_ids
+               for question, status in zip(questions, covered))
+        or any(question["owner"] == "model" and
+               (status["status"] not in ("ready", "limited") or not question["refs"])
+               for question, status in zip(questions, covered))
+    ):
+        raise AdviceAdmissionError("scope_mismatch")
+    if not coverage["model_eligible"] or not any(item["owner"] == "model" for item in questions):
+        raise AdviceAdmissionError("context_blocked")
+    blocking = {gap["gap_id"] for gap in packet["gaps"] if gap["blocking"]}
+    if not blocking <= {ref for item in covered for ref in item["gap_ids"]}:
+        raise AdviceAdmissionError("scope_mismatch")
+    if blocking or any(item["status"] != "ready" for item in covered):
+        if (packet["readiness"] != "limited" or coverage["actions"]["status"] != "withheld"
+                or packet["buy_constraint"]["state"] != "restricted"
+                or packet["buy_constraint"]["reason"] != "research_actions_withheld"
+                or packet["price_conditions"]):
+            raise AdviceAdmissionError("context_blocked")
 
 
 SYSTEM_PROMPT = """You are an investment research analyst. Use concise Simplified Chinese
@@ -221,11 +316,28 @@ class AnalysisInputs:
         )
 
     @classmethod
+    def from_advice_authorized_payload(
+        cls, capabilities: ResearchCapabilities, payload: dict[str, Any], *,
+        advice: AdviceInputs, expected_plan_id: str, expected_instrument_id: str,
+        expected_context_hash: str, external_authorization: dict[str, Any],
+    ) -> AnalysisInputs:
+        """Admit OS-scoped Advice only after its contract/hash/refs validation."""
+        if advice.capabilities != capabilities:
+            raise AdviceAdmissionError("scope_mismatch")
+        return cls._from_payload(
+            capabilities, payload, expected_plan_id=expected_plan_id,
+            expected_instrument_id=expected_instrument_id,
+            expected_context_hash=expected_context_hash, source_mode="public_retrieval",
+            external_authorization=external_authorization, advice=advice,
+        )
+
+    @classmethod
     def _from_payload(
         cls, capabilities: ResearchCapabilities, payload: dict[str, Any], *,
         expected_plan_id: str, expected_instrument_id: str,
         expected_context_hash: str, source_mode: str,
         external_authorization: dict[str, Any] | None = None,
+        advice: AdviceInputs | None = None,
     ) -> AnalysisInputs:
         capabilities.contract.validate("AnalysisContext", payload)
         if payload["source_mode"] != source_mode:
@@ -250,7 +362,9 @@ class AnalysisInputs:
             or set(plan["required_questions"]) != set(method["required_questions"])
         ):
             raise ValueError("analysis method or required questions differ from trusted capabilities")
-        if any(gap["blocking"] for gap in payload["gaps"]):
+        if advice is not None:
+            _validate_advice_scope(payload, advice)
+        elif any(gap["blocking"] for gap in payload["gaps"]):
             raise ValueError("analysis context is blocked; resolve its source or approval gaps before synthesis")
         permission = plan["permission"]
         if external_authorization is not None:

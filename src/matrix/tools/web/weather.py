@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import date
+import errno
+import http.client
+import json
+import logging
+import math
+import socket
+import ssl
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
-import json
 
 from ..base import ToolDefinition, tool_error
 
@@ -32,6 +42,12 @@ tool_definition = ToolDefinition(
     policy_class="external_read",
 )
 
+_logger = logging.getLogger(__name__)
+_REQUEST_BUDGET_SECONDS = 8.0
+_ATTEMPT_TIMEOUT_SECONDS = 3.0
+_MAX_RESPONSE_BYTES = 256 * 1024
+_RETRYABLE_HTTP = frozenset({408, 429, 500, 502, 503, 504})
+
 _GEOCODING_URL = "https://geocoding-api.open-meteo.com/v1/search"
 _FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 _UA = (
@@ -43,9 +59,10 @@ _UA = (
 def weather(city: str, days: int = 1) -> dict[str, Any]:
     """Query current weather and daily forecasts for a city."""
     days = min(max(days, 1), 3)
+    budget = _RequestBudget(time.monotonic() + _REQUEST_BUDGET_SECONDS)
 
     try:
-        latitude, longitude = _resolve_city(city)
+        latitude, longitude = _resolve_city(city, budget)
         data = _fetch_json(
             _FORECAST_URL,
             {
@@ -64,15 +81,25 @@ def weather(city: str, days: int = 1) -> dict[str, Any]:
                 "timezone": "auto",
                 "forecast_days": days,
             },
+            budget, "forecast",
         )
-    except Exception:
-        return tool_error(
-            "weather_get_current",
-            "获取天气",
-            "获取天气数据失败",
-            "请检查城市名称是否正确，或稍后重试。",
-            {"city": city},
-        )
+        _validate_forecast(data, days)
+    except _WeatherFailure as error:
+        _logger.warning("weather failed stage=%s category=%s exception_type=%s http_status=%s",
+                        error.stage, error.category, error.exception_type, error.http_status)
+        explanations = {
+            "timeout": ("天气服务请求超时", "请检查网络连接，稍后重新加载。"),
+            "network": ("无法连接天气服务", "请检查网络、代理或证书设置，稍后重新加载。"),
+            "http": ("天气服务暂未提供有效响应", "请稍后重新加载；持续失败时检查天气服务状态。"),
+            "city_not_found": ("未找到该城市", "请确认城市名称，或尝试英文城市名。"),
+            "invalid_response": ("天气服务返回的数据不完整或格式异常", "请稍后重新加载，勿将缺失字段视为有效天气。"),
+        }
+        reason, suggestion = explanations[error.category]
+        context: dict[str, Any] = {"stage": error.stage, "category": error.category,
+                                   "exception_type": error.exception_type}
+        if error.http_status is not None:
+            context["http_status"] = error.http_status
+        return tool_error("weather_get_current", "获取天气", reason, suggestion, context)
 
     current = data.get("current") or {}
     daily = data.get("daily") or {}
@@ -104,17 +131,99 @@ def weather(city: str, days: int = 1) -> dict[str, Any]:
     return result
 
 
-def _fetch_json(base_url: str, params: dict[str, Any]) -> dict[str, Any]:
+class _WeatherFailure(Exception):
+    def __init__(self, category: str, stage: str, exception_type: str,
+                 http_status: int | None = None, retryable: bool = False):
+        super().__init__(category)
+        self.category = category
+        self.stage = stage
+        self.exception_type = exception_type
+        self.http_status = http_status
+        self.retryable = retryable
+
+
+@dataclass
+class _RequestBudget:
+    deadline: float
+    retries_remaining: int = 1
+
+    def remaining(self, stage: str) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise _WeatherFailure("timeout", stage, "BudgetExceeded")
+        return remaining
+
+
+def _network_failure(error: Exception, stage: str) -> _WeatherFailure:
+    if isinstance(error, urllib.error.HTTPError):
+        return _WeatherFailure("http", stage, type(error).__name__, error.code,
+                               error.code in _RETRYABLE_HTTP)
+    if isinstance(error, http.client.HTTPException):
+        return _WeatherFailure("network", stage, type(error).__name__,
+                               retryable=isinstance(error, http.client.IncompleteRead))
+    cause = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(cause, (TimeoutError, socket.timeout)):
+        return _WeatherFailure("timeout", stage, type(cause).__name__, retryable=True)
+    temporary_codes = {errno.EAGAIN, errno.ECONNRESET, errno.ECONNREFUSED, errno.ETIMEDOUT,
+                       errno.ENETUNREACH, errno.EHOSTUNREACH, socket.EAI_AGAIN}
+    retryable = not isinstance(cause, ssl.SSLError) and (
+        isinstance(cause, ConnectionError) or getattr(cause, "errno", None) in temporary_codes)
+    return _WeatherFailure("network", stage, type(cause).__name__, retryable=retryable)
+
+
+def _fetch_json(base_url: str, params: dict[str, Any], budget: _RequestBudget,
+                stage: str) -> dict[str, Any]:
     query = urllib.parse.urlencode(params)
     request = urllib.request.Request(
         f"{base_url}?{query}",
         headers={"User-Agent": _UA, "Accept-Language": "zh-CN,zh"},
     )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        return json.loads(response.read().decode("utf-8"))
+    while True:
+        try:
+            timeout = min(_ATTEMPT_TIMEOUT_SECONDS, budget.remaining(stage))
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                # Bound memory and check the common deadline between chunks.
+                # urllib socket timeouts do not bound OS DNS resolution; the
+                # caller's API deadline remains the final wall-clock guard.
+                chunks: list[bytes] = []
+                size = 0
+                while True:
+                    remaining = budget.remaining(stage)
+                    # urllib exposes no public response timeout setter. Its
+                    # HTTP(S)Response keeps the existing socket here; adjust
+                    # it before each read so a late chunk cannot reset 3s.
+                    connection = getattr(getattr(getattr(response, "fp", None), "raw", None), "_sock", None)
+                    if connection is not None:
+                        connection.settimeout(min(_ATTEMPT_TIMEOUT_SECONDS, remaining))
+                    chunk = response.read1(min(16384, _MAX_RESPONSE_BYTES + 1 - size))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    size += len(chunk)
+                    if size > _MAX_RESPONSE_BYTES:
+                        raise _WeatherFailure("invalid_response", stage, "ResponseTooLarge")
+                budget.remaining(stage)
+            try:
+                data = json.loads(b"".join(chunks).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as error:
+                raise _WeatherFailure("invalid_response", stage, type(error).__name__) from None
+            if not isinstance(data, dict) or data.get("error"):
+                raise _WeatherFailure("invalid_response", stage, "InvalidPayload")
+            return data
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+            failure = _network_failure(error, stage)
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
+        if not failure.retryable or budget.retries_remaining == 0:
+            raise failure from None
+        # Retry allowance is shared by geocoding and forecast, not reset per URL.
+        if budget.remaining(stage) <= 0.2:
+            raise failure from None
+        budget.retries_remaining -= 1
+        time.sleep(0.15)
 
 
-def _resolve_city(city: str) -> tuple[float, float]:
+def _resolve_city(city: str, budget: _RequestBudget) -> tuple[float, float]:
     aliases = {
         "深圳": (22.5431, 114.0579),
         "shenzhen": (22.5431, 114.0579),
@@ -126,17 +235,57 @@ def _resolve_city(city: str) -> tuple[float, float]:
         "guangzhou": (23.1291, 113.2644),
     }
     normalized = city.strip().lower()
+    if not normalized:
+        raise _WeatherFailure("city_not_found", "geocoding", "EmptyCity")
     if normalized in aliases:
         return aliases[normalized]
 
     data = _fetch_json(
         _GEOCODING_URL,
         {"name": city, "count": 1, "language": "zh", "format": "json"},
+        budget, "geocoding",
     )
-    locations = data.get("results") or []
-    if not locations:
-        raise ValueError(f"city not found: {city}")
-    return float(locations[0]["latitude"]), float(locations[0]["longitude"])
+    locations = data.get("results")
+    if locations is None or locations == []:
+        raise _WeatherFailure("city_not_found", "geocoding", "CityNotFound")
+    try:
+        if not isinstance(locations, list) or not isinstance(locations[0], dict):
+            raise ValueError
+        latitude = _number(locations[0]["latitude"])
+        longitude = _number(locations[0]["longitude"])
+        if not -90 <= latitude <= 90 or not -180 <= longitude <= 180:
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise _WeatherFailure("invalid_response", "geocoding", "InvalidCoordinates") from None
+    return latitude, longitude
+
+
+def _number(value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError
+    return result
+
+
+def _validate_forecast(data: dict[str, Any], days: int) -> None:
+    try:
+        current, daily = data["current"], data["daily"]
+        if not isinstance(current, dict) or not isinstance(daily, dict):
+            raise ValueError
+        for field in ("temperature_2m", "relative_humidity_2m", "apparent_temperature",
+                      "weather_code", "wind_speed_10m"):
+            _number(current[field])
+        for field in ("time", "weather_code", "temperature_2m_max", "temperature_2m_min"):
+            if not isinstance(daily[field], list) or len(daily[field]) < days:
+                raise ValueError
+        for index in range(days):
+            date.fromisoformat(daily["time"][index])
+            for field in ("weather_code", "temperature_2m_max", "temperature_2m_min"):
+                _number(daily[field][index])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise _WeatherFailure("invalid_response", "forecast", "MissingOrInvalidWeatherFields") from None
 
 
 def _at(values: list[Any], index: int) -> Any:
