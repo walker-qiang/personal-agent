@@ -144,6 +144,15 @@ ACTION_OBSERVABLE_OUTCOME_PROMPT = (
     "只修该栏 change_condition，保留两个原动作。"
 )
 
+FINANCIAL_REASSESSMENT_PROMPT = (
+    "股票的 change_condition 若用财报指标复评，逐项写明指标、期间和比较基期。"
+    "依据可见事实的 period、basis 和原文区分单季、年初至报告期末累计和全年；不把报告截止日当作指标口径。"
+    "写同比时，分别说明用上年同季度、上年同期累计或上年全年作比较。"
+    "两项指标口径不同就分开写；不得从累计值倒推单季。用相对期间表述，不在正文写具体日期。"
+    "区分下次披露后要核验的变化和已经观察到的结果，写清什么结果会使本栏考虑备选行动。"
+    "若指标口径或可比基期无法核实，说明具体待核验项以及核验前维持本栏当前行动的条件；不猜口径或编造门槛。"
+)
+
 READING_PROMPT = """Read the scope of each supplied fact before using it.
 Distinguish a single quarter, a year-to-date cumulative period and a full year;
 the filing's report end does not make every paragraph cover that same period.
@@ -501,6 +510,8 @@ class AdviceInputs:
         else:
             system += "\n\n" + ACTION_CHANGE_CONDITION_PROMPT + "\n\n" + ACTION_CHANGE_SCOPE_PROMPT
             system += "\n\n" + ACTION_OBSERVABLE_OUTCOME_PROMPT
+            if content["instrument"]["kind"] == "equity":
+                system += "\n\n" + FINANCIAL_REASSESSMENT_PROMPT
         return {"system": system, "messages": [{
             "role": "user", "content": json.dumps(content, ensure_ascii=False, separators=(",", ":")),
         }]}

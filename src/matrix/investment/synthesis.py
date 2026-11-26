@@ -17,7 +17,7 @@ from .advice import (
     ACTION_CHANGE_CONDITION_PROMPT, ACTION_CHANGE_SCOPE_PROMPT, ACTION_OBSERVABLE_OUTCOME_PROMPT,
     AdviceInputs, ETF_ACTION_EVIDENCE_PROMPT, ETF_REVIEW_PROMPT, RESULT_ATTRIBUTION_PROMPT,
     LEGACY_ETF_ACTION_EVIDENCE_PROMPT,
-    ETF_TURNOVER_THRESHOLD_PROMPT, FUND_EVIDENCE_PROMPT,
+    ETF_TURNOVER_THRESHOLD_PROMPT, FINANCIAL_REASSESSMENT_PROMPT, FUND_EVIDENCE_PROMPT,
     VERSION as ADVICE_VERSION, has_etf_turnover_threshold, is_etf_review_fact, validate_advice_contract,
 )
 from .preparation import ResearchCapabilities
@@ -79,6 +79,7 @@ _ACTION_CHANGE_PROMPTS = "\n\n" + ACTION_CHANGE_CONDITION_PROMPT + "\n\n" + ACTI
 _ANSWER_REPAIR_BASES = (ANSWER_REPAIR_PROMPT, FUND_ANSWER_REPAIR_PROMPT, ETF_TURNOVER_ANSWER_REPAIR_PROMPT)
 _ATTRIBUTION_SUFFIX = "\n\n" + RESULT_ATTRIBUTION_PROMPT
 _ACTION_OUTCOME_SUFFIX = "\n\n" + ACTION_OBSERVABLE_OUTCOME_PROMPT
+_FINANCIAL_REASSESSMENT_SUFFIX = "\n\n" + FINANCIAL_REASSESSMENT_PROMPT
 _ACTION_GATE_SUFFIX = ("\n\n行动以 action_options 为准：没有允许行动的栏位必须填 null；"
                        "每个选择引用与该行动证据相符的已核验发现，不得用缺数作为建议依据。")
 _SCOPED_ACTION_BATCH_BASE = "只调用 return_json，answers 必须是空列表，unheld 和 held 必须填写。"
@@ -103,6 +104,12 @@ ACTION_BATCH_SYSTEMS = (
     scoped + _ACTION_CHANGE_PROMPTS + _ACTION_OUTCOME_SUFFIX + _ACTION_GATE_SUFFIX
     for system in _ACTION_BATCH_BASES
     for scoped in (system, system.replace(_SCOPED_ACTION_BATCH_BASE, _SCOPED_ACTION_BATCH_REPLACEMENT))
+) + tuple(
+    scoped + _ACTION_CHANGE_PROMPTS + _ACTION_OUTCOME_SUFFIX + gate + _FINANCIAL_REASSESSMENT_SUFFIX
+    for scoped, gate in (
+        (ACTION_BATCH_PROMPT, ""),
+        (ACTION_BATCH_PROMPT.replace(_SCOPED_ACTION_BATCH_BASE, _SCOPED_ACTION_BATCH_REPLACEMENT), _ACTION_GATE_SUFFIX),
+    )
 )
 
 
@@ -394,6 +401,8 @@ def _scope_batch(
         system += _ACTION_CHANGE_PROMPTS + _ACTION_OUTCOME_SUFFIX
         if "action_options" in content:
             system += _ACTION_GATE_SUFFIX
+        if content["instrument"]["kind"] == "equity":
+            system += _FINANCIAL_REASSESSMENT_SUFFIX
     else:
         questions = [q for q in content["questions"] if q["question_id"] == question_id]
         if len(questions) != 1 or questions[0]["owner"] != "model":
