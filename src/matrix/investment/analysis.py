@@ -96,6 +96,20 @@ def _validate_advice_scope(context: dict[str, Any], advice: AdviceInputs) -> Non
     blocking = {gap["gap_id"] for gap in packet["gaps"] if gap["blocking"]}
     if not blocking <= {ref for item in covered for ref in item["gap_ids"]}:
         raise AdviceAdmissionError("scope_mismatch")
+    actions = coverage["actions"]
+    if "options" in actions:
+        options = actions["options"]
+        eligible = {item["action"] for item in options if item["status"] == "eligible"}
+        if (len(options) != 5 or {item["action"] for item in options} != {"buy", "wait", "hold", "reduce", "sell"}
+                or any(not set(item["gap_ids"]) <= gap_ids
+                       or item["status"] == "eligible" and (not item["refs"] or item["gap_ids"])
+                       or item["status"] == "withheld" and item["refs"] for item in options)
+                or (actions["status"] == "withheld") != (not eligible)
+                or "buy" in eligible and (not packet["price_ref"] or packet["buy_constraint"]["state"] != "allowed")
+                or "wait" in eligible and not packet["price_ref"]
+                or (blocking or any(item["status"] != "ready" for item in covered)) and packet["readiness"] != "limited"):
+            raise AdviceAdmissionError("scope_mismatch")
+        return
     if blocking or any(item["status"] != "ready" for item in covered):
         if (packet["readiness"] != "limited" or coverage["actions"]["status"] != "withheld"
                 or packet["buy_constraint"]["state"] != "restricted"

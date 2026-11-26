@@ -24,8 +24,8 @@ should each be brief and nonrepetitive; name the choice, decisive evidence and
 opportunity cost. Use at most two short limits and one short change condition.
 For unheld choose buy/wait; for hypothetical held choose hold/reduce/sell.
 Name the alternative_action you considered. business_case and tradeoff must
-explain operating prospects, counter-evidence and why that alternative is
-less suitable. change_condition must name a future observable change and how
+explain operating prospects and why that alternative is less suitable.
+change_condition must name a future observable change and how
 it would alter this action; do not request another click to continue research.
 Holding commits the current market value and must be compared with reducing
 exposure or retaining cash. A profitable company is not automatically a hold.
@@ -104,6 +104,110 @@ Do not write numerical claims, dates, fact IDs or placeholders in narrative.
 A digit-bearing product or brand name may be copied exactly from its cited
 source, but cannot be used as a financial quantity."""
 
+FUND_EVIDENCE_PROMPT = (
+    "只有所引事实包含同口径的可比产品费率或费用基准，才能称本产品费率低、高、有优势或作排名。"
+    "只有该产品自身费率时，说明已披露的是哪些费用、哪些成本未覆盖，由程序展示费率。"
+    "同一产品的管理托管费与综合费率测算接近，也不能推出同类费用优势。"
+    "仅有单期净相对回报时，只说明当期偏离方向；不能推出长期跟踪良好、成本优势或跟踪已有改善。"
+    "这些限制同样适用于行动理由和取舍；不得把分析的局限或未取得的资料写成已证实的优势或恶化。"
+)
+
+ACTION_CHANGE_CONDITION_PROMPT = (
+    "change_condition 要区分启动复评和改变行动。取得资料、更新数据或完成评估，只代表可以开始核验。"
+    "写明用什么口径核验什么判断；若建议改判，另写哪项实际结果会改变当前取舍，以及考虑哪项替代行动。"
+    "若暂不能给出有依据的改判结果，就写明复评哪项判断、在什么前提未成立时仍维持当前行动；不要编造门槛。"
+    "买入前提由程序判定，未评估或未满足时，补齐资料或完成估值都不能作为转向买入的依据。"
+    "action_change_outcome_missing 表示只说了补资料或跑评估；请写核验的具体结果，或改为复评对象加维持行动的条件。"
+)
+
+ACTION_CHANGE_SCOPE_PROMPT = (
+    "每栏的 change_condition 都须沿用该栏的持仓假设、action 和 alternative_action。"
+    "维持时只写当前动作；明确提出改判或评估另一项行动时，只能对应本栏的备选动作。"
+    "未持有栏只考虑等待和新建仓，不得写加仓、减持、卖出或换仓；已持有栏只考虑持有、减持和卖出，不用换仓替代其中任何一个动作。"
+    "替代品表现、费用和换仓成本可以作为比较依据。若证据还不够，只写具体复评事项及维持当前动作的前提。"
+    "action_change_scope_conflict 表示改判条件写了与该栏冲突的动作。若该条校验结果附有 action 和 alternative_action，"
+    "这两个值会被保留；只修该栏 change_condition，使其与原值一致。"
+)
+
+RESULT_ATTRIBUTION_PROMPT = (
+    "把已观察结果、通用风险和本期归因分开写。只有所引资料直接说明同一对象、同一期间、同一口径下该结果的成因，才作归因。"
+    "招募材料或风险章节列出的可能机制，不能解释本期偏离或业绩变动；并列的数值也不能证明因果。"
+    "若只有风险披露，可以说明可能的机制及本期原因尚未核实。能直接引用时，沿用摘录中完整的归因原句和限定。"
+    "原文没有对齐观测期间时，只说明原文披露了什么，不把报告文件的覆盖期当成摘录的观测期。"
+)
+
+ACTION_OBSERVABLE_OUTCOME_PROMPT = (
+    "写明用什么口径比较什么指标，以及哪一方向或哪种可观察结果会改变行动。"
+    "‘核验是否改善’仅是复评问题，‘若这些证据支持’也没有给出改判结果。买入前提通过只是必要条件，另写改变取舍的证据。"
+    "若证据不足以确定改判方向，可以写具体复评问题和维持当前行动的理由；不要编造阈值，也不要让用户自行找资料。"
+    "action_change_outcome_unspecified 表示需补写具体结果或说明为何暂不改判。若附有原 action 和 alternative_action，"
+    "只修该栏 change_condition，保留两个原动作。"
+)
+
+READING_PROMPT = """Read the scope of each supplied fact before using it.
+Distinguish a single quarter, a year-to-date cumulative period and a full year;
+the filing's report end does not make every paragraph cover that same period.
+Do not calculate a single quarter from cumulative figures. A core product,
+segment or underlying holding does not represent the whole company or fund.
+Retain local period and subject qualifiers from the quoted passage; if they
+are unresolved, state that limit rather than choosing a broader interpretation.
+Selected excerpts are not a complete issuer disclosure. A passage not obtained
+or a fact absent from this packet does not prove the issuer did not disclose it.
+Only claim non-disclosure when supplied evidence explicitly supports that claim.
+Weigh the strongest relevant support and contrary evidence actually supplied.
+Do not invent counter-evidence, or turn missing coverage into an adverse fact.
+Read OS condition facts with their recorded status and basis. A condition
+already satisfied in the frozen period cannot be described as a future
+recovery. A future test may concern its persistence, reversal or a new change,
+but must explain the observable evidence and how it would change the action.
+An established aggregate cash-coverage comparison alone does not verify cash
+attribution, earnings authenticity, year-on-year recovery or future persistence.
+Generic future words such as 若, 后续 or 改善 do not establish that meaning.
+Do not turn an assumption or an unverified cause into a reported condition."""
+
+ETF_REVIEW_PROMPT = (
+    "Use the calculated etf_review_ facts for reassessment. If present, the same-basis index PE "
+    "and its historical position, same-session close versus published NAV, and turnover versus "
+    "its baseline are already available. Do not list any supplied metric as missing or ask the "
+    "user to obtain it again. In change_condition name the relevant next observation or a change "
+    "from the recorded state and what judgment to revisit. Distinguish a signal already triggered "
+    "from a future trigger. OS shows thresholds and verification steps; do not repeat the numbers. "
+    "These signals can prompt a review of relative index pricing or trading conditions. They do "
+    "not establish fair value, executable prices, durable tracking quality or buy permission, and "
+    "no single signal automatically changes the investment action."
+)
+
+_ETF_ACTION_EVIDENCE_RULES = (
+    "区分触发复评和改变行动。历史市盈率分位、收盘折溢价或成交额变化，单独或彼此组合只触发复评，"
+    "不能直接触发买入、加仓、减持、卖出或换仓。即使同一句另列费率或跟踪变化，也不能把这些信号写成可独立改判的分支。"
+    "先写查什么资料、复评哪项判断；若要说明何时改变行动，另写哪项可独立核验、足以改变当前取舍的证据。"
+    "仅有复评信号时，写明复评内容和当前行动维持到什么证据出现；不编造估值门槛或下一步交易指令。"
+)
+
+LEGACY_ETF_ACTION_EVIDENCE_PROMPT = _ETF_ACTION_EVIDENCE_RULES + (
+    "例如：分位进入上沿时，按同口径复评指数敞口；若另有可比披露证明所持产品持续跟踪偏离，"
+    "且替代品扣除换仓成本后仍明显更合适，再评估是否换仓。"
+)
+
+ETF_ACTION_EVIDENCE_PROMPT = _ETF_ACTION_EVIDENCE_RULES + (
+    "例如：分位进入上沿时，按同口径复评指数敞口。若假设已持有、当前建议持有且备选为减持，"
+    "另有可比披露证明所持产品持续跟踪偏离，且替代品扣除换仓成本后仍明显更合适，再评估减持。"
+)
+
+ETF_TURNOVER_THRESHOLD_PROMPT = (
+    "成交额比较是阈值观察：用最近交易日成交额的中位数与更早窗口的下四分位作比。"
+    "根据结果只写成交额中位数是否低于该阈值。不同窗口和统计量的比较不能说明成交额或成交活跃度上升、下降、持平或未下降，"
+    "也不能证明流动性、价差、冲击成本或可成交价格。可说明趋势尚待同口径数据核验，或写明今后跌破阈值时复评交易条件。"
+)
+
+
+def is_etf_review_fact(fact: dict[str, Any]) -> bool:
+    return fact["kind"] == "calculated" and fact["key"].startswith("etf_review_")
+
+
+def has_etf_turnover_threshold(facts: list[dict[str, Any]]) -> bool:
+    return any(is_etf_review_fact(fact) and fact["key"] == "etf_review_turnover_below_baseline" for fact in facts)
+
 
 def packet_hash(packet: dict[str, Any]) -> str:
     value = {**packet, "packet_hash": ""}
@@ -168,7 +272,22 @@ class AdviceInputs:
             raise ValueError("decision facts changed their registered asset method")
         if [item["dimension"] for item in packet["assessments"]] != method["dimensions"]:
             raise ValueError("company and fund assessment dimensions cannot substitute for one another")
-        if [item["question_id"] for item in packet["questions"]] != method["required_questions"]:
+        question_ids = [item["question_id"] for item in packet["questions"]]
+        required = method["required_questions"]
+        if packet["method_id"] == "fund.equity_index" and question_ids == [*required, "index_valuation_history"]:
+            question = packet["questions"][-1]
+            by_key = {fact["key"]: fact for fact in packet["facts"] if fact["ref"] in question["refs"]}
+            expected_kinds = {
+                "related_index_pe": "observation",
+                "related_index_history_median_pe": "calculated",
+                "related_index_history_percentile_pct": "calculated",
+                "related_index_history_sample_count": "calculated",
+            }
+            if (question["owner"] != "model" or not packet["instrument"].get("related_index")
+                    or any(key not in by_key or by_key[key]["kind"] != kind or by_key[key]["value"] is None
+                           or by_key[key]["status"] == "not_applicable" for key, kind in expected_kinds.items())):
+                raise ValueError("index valuation history lacks program-owned index evidence")
+        elif question_ids != required:
             raise ValueError("decision facts changed the method questions")
         refs = {item["ref"] for item in packet["facts"]}
         if len(refs) != len(packet["facts"]):
@@ -183,6 +302,8 @@ class AdviceInputs:
         )]
         used += [ref for item in packet["source_reconciliations"]
                  for ref in (item["provider_ref"], item["issuer_ref"]) if ref]
+        used += [ref for option in packet.get("coverage", {}).get("actions", {}).get("options", [])
+                 for ref in option["refs"]]
         if packet["price_ref"]:
             used.append(packet["price_ref"])
         if not set(used) <= refs:
@@ -232,8 +353,28 @@ class AdviceInputs:
             fields["answer_refs"]["items"] = {"enum": questions}
             for field, length in (("business_case", 220), ("tradeoff", 160), ("change_condition", 130)):
                 fields[field].update(maxLength=length, description=qualitative + "价格条件与估值标签由程序拼接，不在此重复。")
-        if packet["buy_constraint"]["state"] != "allowed":
-            result["properties"]["unheld"]["properties"]["action"]["enum"] = ["wait"]
+            fields["change_condition"]["description"] += (
+                "结合所引事实说明后续可观察变化及行动影响；当期已成立的条件不能写成尚待恢复。"
+                "如需观察持续或反转，应明确后续核验对象，不能仅加‘若’‘后续’作为未来条件。"
+            )
+        coverage = packet.get("coverage", {}).get("actions", {})
+        options = coverage.get("options")
+        for position in ("unheld", "held"):
+            fields = result["properties"][position]["properties"]
+            allowed = fields["action"]["enum"]
+            if options is not None:
+                eligible = {option["action"] for option in options if option["status"] == "eligible"}
+                allowed = [action for action in allowed if action in eligible]
+            elif position == "unheld" and packet["buy_constraint"]["state"] != "allowed":
+                allowed = ["wait"]
+            if not allowed or coverage.get("status") == "withheld":
+                result["properties"][position] = {"type": "null"}
+            else:
+                fields["action"]["enum"] = allowed
+                if len(allowed) == 1:
+                    fields["alternative_action"]["enum"] = [
+                        action for action in fields["alternative_action"]["enum"] if action != allowed[0]
+                    ]
         return result
 
     def model_request(self, *, research_focus: str = "") -> dict[str, Any]:
@@ -318,6 +459,15 @@ class AdviceInputs:
             and not item["key"].startswith(("pe_history_", "pb_history_", "peer_snapshot_", "target_to_peer_"))
             and item["key"] not in ("market_pe_reference", "market_pb_reference")
         ]
+        content["reading_context"] = {
+            "source_scope": "program_selected_excerpts_not_complete_issuer_disclosure",
+            "excerpt_refs": [item["ref"] for item in content["facts"] if item["kind"] == "excerpt"],
+            "condition_facts": [
+                {key: item[key] for key in ("ref", "key", "status")}
+                for item in content["facts"]
+                if item["kind"] == "relation" and item["key"] == "current_operating_cash_covers_parent_profit"
+            ],
+        }
         content["tool_index"] = self.capabilities.tool_index(packet["method_id"])
         content["output_instructions"] = (
             "输出仅含定性解释和 refs，不写数值、日期、中文近似比例、价格位置或估值标签；程序负责展示这些内容。"
@@ -326,6 +476,31 @@ class AdviceInputs:
             "说明所选行动为何优于备选及占用资金的代价，不以缺数推断经营恶化，也不要求用户再次点击。"
         )
         system = FUND_SYSTEM_PROMPT if packet["instrument"]["kind"] == "fund" else SYSTEM_PROMPT
+        system += "\n\n" + READING_PROMPT + "\n\n" + RESULT_ATTRIBUTION_PROMPT
+        if packet["instrument"]["kind"] == "fund":
+            system += "\n\n" + FUND_EVIDENCE_PROMPT
+        if any(is_etf_review_fact(fact) for fact in content["facts"]):
+            system += "\n\n" + ETF_REVIEW_PROMPT + "\n\n" + ETF_ACTION_EVIDENCE_PROMPT
+        if has_etf_turnover_threshold(content["facts"]):
+            system += "\n\n" + ETF_TURNOVER_THRESHOLD_PROMPT
+        action_coverage = packet.get("coverage", {}).get("actions", {})
+        if "options" in action_coverage:
+            content["action_options"] = action_coverage["options"]
+            system += (
+                "\n\nChoose the current action only from eligible options in action_options. Cite a supported answer "
+                "that uses a fact listed for that action. If a position has no eligible choice, return null for it. "
+                "If no action is justified by evidence, leave that position null. An alternative is only a comparison or future "
+                "reassessment, never an action authorized now. If wait is the only allowed unheld action, use buy "
+                "as the excluded alternative and explain what observable result would justify reassessment, not an immediate buy. "
+                "Do not put trade recommendations in research answers. "
+                "If no current quote was admitted, a holding or risk opinion must not state a price or an execution instruction."
+            )
+        if action_coverage.get("status") == "withheld":
+            content.pop("held_task", None)
+            system += "\n\nOnly answer the supplied evidence-supported questions. unheld and held must be null; never give an action in the analysis text."
+        else:
+            system += "\n\n" + ACTION_CHANGE_CONDITION_PROMPT + "\n\n" + ACTION_CHANGE_SCOPE_PROMPT
+            system += "\n\n" + ACTION_OBSERVABLE_OUTCOME_PROMPT
         return {"system": system, "messages": [{
             "role": "user", "content": json.dumps(content, ensure_ascii=False, separators=(",", ":")),
         }]}
