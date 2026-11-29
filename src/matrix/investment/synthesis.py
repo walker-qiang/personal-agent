@@ -52,8 +52,10 @@ CITED_PERIOD_STOCK_DECISION_FORMAT = "grounded-v11"
 FINANCIAL_COMPARISON_ACTION_FORMAT = "grounded-v12"
 NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT = "grounded-v13"
 SCOPED_STOCK_ACTION_FORMAT = "grounded-v14"
+STOCK_INTERPRETATION_ACTION_FORMAT = "grounded-v15"
+_SCOPED_STOCK_ACTION_FORMATS = (SCOPED_STOCK_ACTION_FORMAT, STOCK_INTERPRETATION_ACTION_FORMAT)
 _FINANCIAL_COMPARISON_ACTION_FORMATS = (
-    FINANCIAL_COMPARISON_ACTION_FORMAT, NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT, SCOPED_STOCK_ACTION_FORMAT,
+    FINANCIAL_COMPARISON_ACTION_FORMAT, NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT, *_SCOPED_STOCK_ACTION_FORMATS,
 )
 _INDEX_REVIEW_ACTION_FORMATS = (
     INDEX_REVIEW_ACTION_DECISION_FORMAT, POSITIONED_INDEX_REVIEW_ACTION_DECISION_FORMAT,
@@ -290,6 +292,19 @@ _ACTION_SYSTEMS[SCOPED_STOCK_ACTION_FORMAT] = _ACTION_SYSTEMS[NORMALIZED_FINANCI
     "解释比较和已核验的风险发现如何影响选择，不把比较推断为经营成因。"
     "若不足以支持取舍，明确不作建议，不默认等待或持有。"
 )
+_ACTION_SYSTEMS[STOCK_INTERPRETATION_ACTION_FORMAT] = _ACTION_SYSTEMS[SCOPED_STOCK_ACTION_FORMAT] + (
+    "决策理由采用两句：第一句写已引用证据对本栏取舍的含义；第二句写采用该选择相对备选放弃什么或承担什么。"
+    "不要在理由中再报财务指标、期间或变化方向，这些已经通过字段交给程序。"
+    "例如，若盈利韧性和资本回报信号不足以形成一致判断，可写「现有盈利韧性足以继续关注，但回报质量"
+    "不足以打消新增敞口的顾虑。保留现金可以等待更清晰的证据，代价是错过潜在反弹。」"
+    "若 action_issues 附 reason_basis，该栏的行动、备选、引用和复评已锁定；只填 decision_reason，"
+    "根据 reason_basis 中指定的引用解释该取舍，勿重述事实或增添新的引用。"
+    "如无法支持这个取舍，decision_reason 返回空字符串，由程序保留研究并搁置该栏。"
+)
+_REASON_REPAIR_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["decision_reason"],
+    "properties": {"decision_reason": {"type": "string", "maxLength": 180}},
+}
 
 
 def _action_review_schema(action_format: str, position: str) -> dict[str, Any]:
@@ -637,7 +652,7 @@ def _validated_batch_answers(advice: AdviceInputs, value: Any, *, allow_subset: 
     return value
 
 
-def _valid_action_issues(value: Any) -> bool:
+def _valid_action_issues(value: Any, *, allow_reason_repair: bool = False) -> bool:
     if not isinstance(value, list) or not 1 <= len(value) <= 32:
         return False
     for issue in value:
@@ -652,6 +667,10 @@ def _valid_action_issues(value: Any) -> bool:
             if not isinstance(issue["detail"], str) or not 1 <= len(issue["detail"]) <= 400:
                 return False
             keys.remove("detail")
+        if "reason_basis" in keys:
+            if not allow_reason_repair or not path.endswith(".decision_reason"):
+                return False
+            keys.remove("reason_basis")
         if keys == {"path", "code"}:
             continue
         legacy_review = (path.endswith(".change_condition")
@@ -663,6 +682,44 @@ def _valid_action_issues(value: Any) -> bool:
         if issue["action"] not in allowed or issue["alternative_action"] not in allowed:
             return False
     return True
+
+
+def _reason_repair_positions(
+    issues: list[dict[str, Any]], options: list[dict[str, Any]], answers: list[dict[str, Any]],
+    comparisons: list[dict[str, Any]],
+) -> set[str]:
+    """Admit only a complete, already chosen evidence scope for a prose repair."""
+    positions: set[str] = set()
+    options_by_action = {option["action"]: option["comparison_refs"] for option in options}
+    prior_ids = {answer["question_id"] for answer in answers}
+    known_comparisons = {comparison["ref"] for comparison in comparisons}
+    financial_refs = _financial_conclusion_refs(answers)
+    for position, allowed in (("unheld", {"wait", "buy"}), ("held", {"hold", "reduce", "sell"})):
+        related = [i for i in issues if i["path"].split(".", 1)[0] == position]
+        if not any("reason_basis" in issue for issue in related):
+            continue
+        basis = related[0].get("reason_basis")
+        if (not isinstance(basis, dict) or set(basis) != {
+            "action", "alternative_action", "answer_refs", "financial_comparison_refs",
+        } or not all(i["path"] == position + ".decision_reason" and i.get("reason_basis") == basis for i in related)):
+            raise ValueError("inconsistent reason repair scope")
+        action, alternative, answer_refs, refs = (
+            basis[k] for k in ("action", "alternative_action", "answer_refs", "financial_comparison_refs")
+        )
+        if (not isinstance(action, str) or action not in allowed or action not in options_by_action
+                or not isinstance(alternative, str) or alternative not in allowed - {action}
+                or not isinstance(answer_refs, list) or not answer_refs
+                or not isinstance(refs, list) or len(refs) > 2
+                or any(not isinstance(v, str) for v in [*answer_refs, *refs])
+                or not set(answer_refs) <= prior_ids or len(refs) != len(set(refs))
+                or not set(refs) <= known_comparisons):
+            raise ValueError("invalid reason repair basis")
+        direct = options_by_action[action]
+        if (direct and (set(refs) != set(direct) or "risk_factors" not in answer_refs)
+                or not direct and refs and (FINANCIAL_QUALITY not in answer_refs or not set(refs) <= financial_refs)):
+            raise ValueError("reason repair does not cite the selected action's evidence")
+        positions.add(position)
+    return positions
 
 
 def _valid_answer_issue(value: Any) -> bool:
@@ -811,7 +868,8 @@ def _scope_batch(
         raise ResearchPrepareError("scope_mismatch")
     financial_comparisons = _financial_comparisons(packet) if financial_answer or financial_action else []
     if question_id == ACTION_BATCH:
-        if not _valid_action_issues(action_issues):
+        reason_repair = action_format == STOCK_INTERPRETATION_ACTION_FORMAT
+        if not _valid_action_issues(action_issues, allow_reason_repair=reason_repair):
             raise ResearchPrepareError("scope_mismatch")
         if action_format in _INDEX_REVIEW_ACTION_FORMATS and packet["method_id"] != "fund.equity_index":
             raise ResearchPrepareError("scope_mismatch")
@@ -819,7 +877,7 @@ def _scope_batch(
         prior_ids = {answer["question_id"] for answer in prior_answers}
         allowed_stock_actions = None
         direct_refs: set[str] = set()
-        if action_format == SCOPED_STOCK_ACTION_FORMAT:
+        if action_format in _SCOPED_STOCK_ACTION_FORMATS:
             try:
                 allowed_stock_actions, direct_refs = _stock_action_scope(
                     stock_action_options, content["action_options"], financial_comparisons, prior_ids,
@@ -831,6 +889,14 @@ def _scope_batch(
         if financial_action:
             selected = _financial_conclusion_refs(prior_answers) | direct_refs
             financial_comparisons = [item for item in financial_comparisons if item["ref"] in selected]
+        repair_positions: set[str] = set()
+        if reason_repair:
+            try:
+                repair_positions = _reason_repair_positions(
+                    action_issues, stock_action_options, prior_answers, financial_comparisons,
+                )
+            except ValueError:
+                raise ResearchPrepareError("scope_mismatch") from None
         refs = _cited_refs(prior_answers) | set(packet["required_risk_refs"])
         refs.update(direct_refs)
         review_refs = {fact["ref"] for fact in content["facts"] if is_etf_review_fact(fact)}
@@ -849,6 +915,9 @@ def _scope_batch(
                 continue
             if properties[position] == {"type": "null"}:
                 raise ResearchPrepareError("scope_mismatch")
+            if position in repair_positions:
+                properties[position] = _REASON_REPAIR_SCHEMA
+                continue
             properties[position]["type"] = "object"
             fields = properties[position]["properties"]
             if allow_subset:
@@ -997,7 +1066,11 @@ def prepare(value: dict[str, Any]) -> dict[str, Any]:
         raise ResearchPrepareError("scope_mismatch")
     if question_id != ACTION_BATCH and ("batch_answers" in value or "action_issues" in value):
         raise ResearchPrepareError("scope_mismatch")
-    if ("stock_action_options" in value) != (action_format == SCOPED_STOCK_ACTION_FORMAT):
+    if ("stock_action_options" in value) != (action_format in _SCOPED_STOCK_ACTION_FORMATS):
+        raise ResearchPrepareError("scope_mismatch")
+    if (isinstance(value.get("action_issues"), list)
+            and any(isinstance(i, dict) and "reason_basis" in i for i in value["action_issues"])
+            and auth.get("allow_answer_repair") is not True):
         raise ResearchPrepareError("scope_mismatch")
     if "answer_issue" in value and not _valid_scoped_repair_issue(auth, scope_key, question_id, value["answer_issue"]):
         raise ResearchPrepareError("scope_mismatch")
@@ -1129,7 +1202,7 @@ def _validate_scoped_payload(
                 raise ValueError("archived stock comparison policy for a non-stock target")
             systems = tuple(system + _STOCK_ANSWER_SUFFIXES[policy] for system in systems)
     financial_action = action_format in _FINANCIAL_COMPARISON_ACTION_FORMATS
-    scoped_stock_action = action_format == SCOPED_STOCK_ACTION_FORMAT
+    scoped_stock_action = action_format in _SCOPED_STOCK_ACTION_FORMATS
     if ("stock_action_options" in content) != scoped_stock_action:
         raise ValueError("archived stock action evidence is outside its scope")
     structured_financial = content.get("answer_validation_policy") == STRUCTURED_FINANCIAL_ANSWER_POLICY
@@ -1165,15 +1238,24 @@ def _validate_scoped_payload(
     questions = content["questions"]
     if question_id == ACTION_BATCH:
         prior_ids = {item["question_id"] for item in content["prior_answers"]}
-        if questions or not _valid_action_issues(content.get("action_issues")) or not prior_ids or len(prior_ids) != len(content["prior_answers"]) or (
+        issues = content.get("action_issues")
+        reason_repair = action_format == STOCK_INTERPRETATION_ACTION_FORMAT and auth.get("allow_answer_repair") is True
+        if questions or not _valid_action_issues(issues, allow_reason_repair=reason_repair) or not prior_ids or len(prior_ids) != len(content["prior_answers"]) or (
             answers.get("minItems") != 0 or answers.get("maxItems") != 0
         ):
             raise ValueError("archived action synthesis differs from the authorized prior answers")
+        repair_positions = _reason_repair_positions(
+            issues, content["stock_action_options"], content["prior_answers"], comparisons,
+        ) if reason_repair else set()
         for position in ("unheld", "held"):
             position_schema = properties[position]
             if position_schema == {"type": "null"}:
                 if any(issue["path"].split(".", 1)[0] == position for issue in content["action_issues"]):
                     raise ValueError("archived action repair targets a withheld position")
+                continue
+            if position in repair_positions:
+                if position_schema != _REASON_REPAIR_SCHEMA:
+                    raise ValueError("archived reason repair changed its allowed field")
                 continue
             fields = position_schema["properties"]
             references = fields["answer_refs"]["items"]["enum"]
