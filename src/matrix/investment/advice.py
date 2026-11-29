@@ -144,6 +144,14 @@ ACTION_OBSERVABLE_OUTCOME_PROMPT = (
     "只修该栏 change_condition，保留两个原动作。"
 )
 
+ACTION_CONDITION_REPAIR_PROMPT = (
+    "只改 action_issues 指定栏位的 change_condition，保留原行动和备选行动。"
+    "在实际引出备选行动的同一个条件句中，写全指标、比较口径、基准和需要观察到的结果；"
+    "即使前一句已经说明，也不要在改判句里缩写成‘若有改善’或‘若情况好转’。"
+    "例如写‘若同累计期间、同币种的经营现金流由未覆盖转为覆盖正归母净利润’，不要只写‘若现金覆盖改善’。"
+    "若没有可核验的基准，只说明将核验什么和核验前维持当前行动的前提。"
+)
+
 FINANCIAL_REASSESSMENT_PROMPT = (
     "股票的 change_condition 若用财报指标复评，逐项写明指标、期间和比较基期。"
     "依据可见事实的 period、basis 和原文区分单季、年初至报告期末累计和全年；不把报告截止日当作指标口径。"
@@ -152,6 +160,42 @@ FINANCIAL_REASSESSMENT_PROMPT = (
     "区分下次披露后要核验的变化和已经观察到的结果，写清什么结果会使本栏考虑备选行动。"
     "若指标口径或可比基期无法核实，说明具体待核验项以及核验前维持本栏当前行动的条件；不猜口径或编造门槛。"
 )
+
+VERIFIABLE_REASSESSMENT_PROMPT = (
+    "分清复评触发与足以考虑备选行动的证据。仅在明确考虑备选行动时，"
+    "写出可核验的指标、比较基准和结果；无法确定基准时，只说明将核验什么和核验前维持何种行动。"
+    "若估值上下文的 buy_constraint.reason 表明入场价格尚未满足，经营改善只启动复评；"
+    "考虑新建仓还须明确重新核算并满足程序入场条件，不抄写或编造价格门槛。"
+    "以现金覆盖变化作为条件时，使用同累计期间、同币种的经营现金流与正归母净利润，"
+    "指明相对哪个可比期间的覆盖变化，或写清从未覆盖到已覆盖；不能把未核实的口径当作已确认基准。"
+    "ETF 的改判若取决于持续跟踪变化，说明多期同口径的跟踪误差或绝对偏离如何相对披露目标或可比基线变化。"
+    "若依赖替代品，说明同类敞口下扣除换仓成本后具体是跟踪偏离还是综合成本更低。"
+    "单期偏离只说明当期；没有适用目标或基线时，不猜持续期数、允许偏差或替代品优势。"
+)
+
+ETF_ACTION_REASSESSMENT_PROMPT = (
+    "ETF 行动复评：逐栏依据 prior_answers（如有）和本轮事实选择写法。"
+    "有适用基准且要提出备选行动时，说明哪项同口径多期跟踪指标超过披露目标或较可比基线扩大、收窄；"
+    "如依赖同指数或同类敞口的替代品，指明扣除换仓成本后跟踪偏离更小或综合成本更低。"
+    "不要只把它们写成‘持续偏离’或‘明显更优’，也不要用跟踪恶化支持新建仓。"
+    "缺适用基准时，只写复评对象和维持本栏当前行动的理由，不附带‘再考虑’备选行动的分支。"
+    "例如当前为持有，可写‘下期披露后按同区间核对基金扣费后回报与基准差异；"
+    "没有可比的多期跟踪恶化证据前维持持有’。未持有栏可用同一复评口径，维持该栏已选行动。"
+    "buy_constraint.reason 为 no_program_owned_entry_rule 时，本轮没有程序入场规则："
+    "不要写重新核算、核验或满足程序入场条件，也不要把它写成尚未达标。本轮如只能等待，买入仍可作为未采纳的备选。"
+)
+
+ETF_INDEPENDENT_CONDITIONS_PROMPT = (
+    "用‘或’列出多个足以考虑备选行动的条件时，每个条件单独写清指标、比较对象和方向，不借用另一项的比较口径。"
+    "单写‘多期跟踪偏离持续扩大’没有基准：应比较同口径的历史窗口或发行人披露的适用目标。"
+    "单写‘综合成本劣于可比替代品’也不够：应比较相同敞口，并说明计入换仓成本后哪项指标更高或更低。"
+    "任一条件缺乏可用基准，就删掉该改判分支；均缺基准时，说明下期核对什么和为何维持本栏当前行动。"
+)
+
+
+def is_equity_index_etf(packet: dict[str, Any]) -> bool:
+    return packet["method_id"] == "fund.equity_index" and packet["instrument"].get("structure") == "etf"
+
 
 READING_PROMPT = """Read the scope of each supplied fact before using it.
 Distinguish a single quarter, a year-to-date cumulative period and a full year;
@@ -172,6 +216,8 @@ but must explain the observable evidence and how it would change the action.
 An established aggregate cash-coverage comparison alone does not verify cash
 attribution, earnings authenticity, year-on-year recovery or future persistence.
 Generic future words such as 若, 后续 or 改善 do not establish that meaning.
+For the forecast filing-date comparison use the program's recorded result.
+A forecast date on or after the filing day does not confirm the report incorporated that filing.
 Do not turn an assumption or an unverified cause into a reported condition."""
 
 ETF_REVIEW_PROMPT = (
@@ -488,7 +534,8 @@ class AdviceInputs:
         system += "\n\n" + READING_PROMPT + "\n\n" + RESULT_ATTRIBUTION_PROMPT
         if packet["instrument"]["kind"] == "fund":
             system += "\n\n" + FUND_EVIDENCE_PROMPT
-        if any(is_etf_review_fact(fact) for fact in content["facts"]):
+        etf_review = any(is_etf_review_fact(fact) for fact in content["facts"])
+        if etf_review:
             system += "\n\n" + ETF_REVIEW_PROMPT + "\n\n" + ETF_ACTION_EVIDENCE_PROMPT
         if has_etf_turnover_threshold(content["facts"]):
             system += "\n\n" + ETF_TURNOVER_THRESHOLD_PROMPT
@@ -512,6 +559,10 @@ class AdviceInputs:
             system += "\n\n" + ACTION_OBSERVABLE_OUTCOME_PROMPT
             if content["instrument"]["kind"] == "equity":
                 system += "\n\n" + FINANCIAL_REASSESSMENT_PROMPT
+            if content["instrument"]["kind"] == "equity" or etf_review:
+                system += "\n\n" + VERIFIABLE_REASSESSMENT_PROMPT
+            if is_equity_index_etf(packet):
+                system += "\n\n" + ETF_ACTION_REASSESSMENT_PROMPT + "\n\n" + ETF_INDEPENDENT_CONDITIONS_PROMPT
         return {"system": system, "messages": [{
             "role": "user", "content": json.dumps(content, ensure_ascii=False, separators=(",", ":")),
         }]}
