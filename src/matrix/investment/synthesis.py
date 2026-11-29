@@ -51,7 +51,10 @@ SENTENCE_SCOPED_STOCK_DECISION_FORMAT = "grounded-v10"
 CITED_PERIOD_STOCK_DECISION_FORMAT = "grounded-v11"
 FINANCIAL_COMPARISON_ACTION_FORMAT = "grounded-v12"
 NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT = "grounded-v13"
-_FINANCIAL_COMPARISON_ACTION_FORMATS = (FINANCIAL_COMPARISON_ACTION_FORMAT, NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT)
+SCOPED_STOCK_ACTION_FORMAT = "grounded-v14"
+_FINANCIAL_COMPARISON_ACTION_FORMATS = (
+    FINANCIAL_COMPARISON_ACTION_FORMAT, NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT, SCOPED_STOCK_ACTION_FORMAT,
+)
 _INDEX_REVIEW_ACTION_FORMATS = (
     INDEX_REVIEW_ACTION_DECISION_FORMAT, POSITIONED_INDEX_REVIEW_ACTION_DECISION_FORMAT,
     NO_GATE_INDEX_REVIEW_ACTION_DECISION_FORMAT, CURRENT_INDEX_REVIEW_ACTION_DECISION_FORMAT,
@@ -259,10 +262,13 @@ _ACTION_SYSTEMS[SENTENCE_SCOPED_STOCK_DECISION_FORMAT] = _ACTION_SYSTEMS[PERIOD_
     "若要说明累计与单季方向不同，只说和行动有关的具体期间。"
 )
 _ACTION_SYSTEMS[CITED_PERIOD_STOCK_DECISION_FORMAT] = _ACTION_SYSTEMS[SENTENCE_SCOPED_STOCK_DECISION_FORMAT]
+_FINANCIAL_ACTION_CITATION = (
+    "若财务比较影响本栏行动，引用 financial_quality 并在 financial_comparison_refs 选择最多两项"
+    " program_financial_comparisons 中的 ref。"
+)
 _ACTION_SYSTEMS[FINANCIAL_COMPARISON_ACTION_FORMAT] = _DIRECTIONAL_STOCK_REVIEW_ACTION_PROMPT.replace(
     _STOCK_DIRECTION_REQUIREMENT,
-    "若财务比较影响本栏行动，引用 financial_quality 并在 financial_comparison_refs 选择最多两项"
-    " program_financial_comparisons 中的 ref。程序展示指标、期间、比较基期和方向。"
+    _FINANCIAL_ACTION_CITATION + "程序展示指标、期间、比较基期和方向。"
     "decision_reason 只解释已选比较及其他已核验发现如何影响选择，即使业务分题已有方向，也不重复。"
     "例如“这项盈利记录不足以支撑新增敞口，暂留现金会错过后续反弹”；指标和方向只通过引用交给程序展示。"
     "没有可用或与行动有关的比较，或 action 为 insufficient_basis 时，financial_comparison_refs 填空列表；"
@@ -273,6 +279,16 @@ _ACTION_SYSTEMS[FINANCIAL_COMPARISON_ACTION_FORMAT] = _DIRECTIONAL_STOCK_REVIEW_
 )
 _ACTION_SYSTEMS[NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT] = _ACTION_SYSTEMS[FINANCIAL_COMPARISON_ACTION_FORMAT] + (
     "把该情景视为假设，不推断买入成本、未实现盈亏或能锁定收益。用未来敞口和机会成本解释建议。"
+)
+_ACTION_SYSTEMS[SCOPED_STOCK_ACTION_FORMAT] = _ACTION_SYSTEMS[NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT].replace(
+    _FINANCIAL_ACTION_CITATION,
+    "stock_action_options 是按行动核验的选项。若所选项的 comparison_refs 非空，"
+    "沿用其全部编号填 financial_comparison_refs，answer_refs 同时引用 risk_factors。"
+    "若所选项的 comparison_refs 为空且财务比较影响行动，才引用 financial_quality，"
+    "并从其结论中选最多两项程序比较。"
+) + (
+    "解释比较和已核验的风险发现如何影响选择，不把比较推断为经营成因。"
+    "若不足以支持取舍，明确不作建议，不默认等待或持有。"
 )
 
 
@@ -752,11 +768,35 @@ def _financial_conclusion_refs(answers: list[dict[str, Any]]) -> set[str]:
             for ref in answer["conclusion"]["refs"]}
 
 
+def _stock_action_scope(
+    options: Any, coverage: list[dict[str, Any]], comparisons: list[dict[str, Any]], prior_ids: set[str],
+) -> tuple[set[str], set[str]]:
+    if not isinstance(options, list) or not 1 <= len(options) <= 5:
+        raise ValueError("invalid stock action scope")
+    eligible = {o["action"] for o in coverage if o["status"] == "eligible"}
+    comparison_refs = {item["ref"] for item in comparisons}
+    actions: set[str] = set()
+    refs: set[str] = set()
+    for option in options:
+        if not isinstance(option, dict) or option.keys() != {"action", "comparison_refs"}:
+            raise ValueError("invalid stock action option")
+        action, selected = option["action"], option["comparison_refs"]
+        if (not isinstance(action, str) or action not in eligible or action in actions
+                or not isinstance(selected, list) or any(not isinstance(ref, str) for ref in selected)
+                or not set(selected) <= comparison_refs
+                or selected and (action not in {"wait", "hold"} or "risk_factors" not in prior_ids
+                                 or len(selected) != 2 or len(set(selected)) != 2)):
+            raise ValueError("invalid stock action evidence")
+        actions.add(action)
+        refs.update(selected)
+    return actions, refs
+
+
 def _scope_batch(
     advice: AdviceInputs, prompt: dict[str, Any], schema: dict[str, Any],
     key: str, question_id: str, batch_answers: Any, action_issues: Any,
     *, allow_subset: bool = False, answer_issue: dict[str, str] | None = None, action_format: str = "",
-    structured_financial: bool = False,
+    structured_financial: bool = False, stock_action_options: Any = None,
 ) -> dict[str, Any]:
     packet = json.loads(advice.payload_json)
     content = json.loads(prompt["messages"][0]["content"])
@@ -777,10 +817,22 @@ def _scope_batch(
             raise ResearchPrepareError("scope_mismatch")
         prior_answers = _validated_batch_answers(advice, batch_answers, allow_subset=allow_subset)
         prior_ids = {answer["question_id"] for answer in prior_answers}
+        allowed_stock_actions = None
+        direct_refs: set[str] = set()
+        if action_format == SCOPED_STOCK_ACTION_FORMAT:
+            try:
+                allowed_stock_actions, direct_refs = _stock_action_scope(
+                    stock_action_options, content["action_options"], financial_comparisons, prior_ids,
+                )
+            except ValueError:
+                raise ResearchPrepareError("scope_mismatch") from None
+            content["stock_action_options"] = stock_action_options
+            content["action_options"] = [o for o in content["action_options"] if o["action"] in allowed_stock_actions]
         if financial_action:
-            selected = _financial_conclusion_refs(prior_answers)
+            selected = _financial_conclusion_refs(prior_answers) | direct_refs
             financial_comparisons = [item for item in financial_comparisons if item["ref"] in selected]
         refs = _cited_refs(prior_answers) | set(packet["required_risk_refs"])
+        refs.update(direct_refs)
         review_refs = {fact["ref"] for fact in content["facts"] if is_etf_review_fact(fact)}
         refs.update(review_refs)
         refs.update(fact["ref"] for fact in content["facts"]
@@ -803,6 +855,10 @@ def _scope_batch(
                 reference_schema = fields["answer_refs"]["items"]
                 reference_schema["enum"] = [qid for qid in reference_schema["enum"] if qid in prior_ids]
             allowed = fields["action"]["enum"]
+            if allowed_stock_actions is not None:
+                allowed = [action for action in allowed if action in allowed_stock_actions]
+                if not allowed:
+                    raise ResearchPrepareError("scope_mismatch")
             if len(allowed) == 1:
                 fields["alternative_action"]["enum"] = [
                     option for option in fields["alternative_action"]["enum"] if option != allowed[0]
@@ -941,6 +997,8 @@ def prepare(value: dict[str, Any]) -> dict[str, Any]:
         raise ResearchPrepareError("scope_mismatch")
     if question_id != ACTION_BATCH and ("batch_answers" in value or "action_issues" in value):
         raise ResearchPrepareError("scope_mismatch")
+    if ("stock_action_options" in value) != (action_format == SCOPED_STOCK_ACTION_FORMAT):
+        raise ResearchPrepareError("scope_mismatch")
     if "answer_issue" in value and not _valid_scoped_repair_issue(auth, scope_key, question_id, value["answer_issue"]):
         raise ResearchPrepareError("scope_mismatch")
     if auth.get("advice_protocol") != ADVICE_VERSION:
@@ -994,6 +1052,7 @@ def prepare(value: dict[str, Any]) -> dict[str, Any]:
                                   value.get("batch_answers"), value.get("action_issues"),
                                   allow_subset=auth["model"] == PRO_MODEL, answer_issue=value.get("answer_issue"),
                                   action_format=action_format,
+                                  stock_action_options=value.get("stock_action_options"),
                                   structured_financial=caps.get("advice_protocol", {}).get("financial_answer_policy")
                                   == STRUCTURED_FINANCIAL_ANSWER_POLICY)
         else:
@@ -1070,6 +1129,9 @@ def _validate_scoped_payload(
                 raise ValueError("archived stock comparison policy for a non-stock target")
             systems = tuple(system + _STOCK_ANSWER_SUFFIXES[policy] for system in systems)
     financial_action = action_format in _FINANCIAL_COMPARISON_ACTION_FORMATS
+    scoped_stock_action = action_format == SCOPED_STOCK_ACTION_FORMAT
+    if ("stock_action_options" in content) != scoped_stock_action:
+        raise ValueError("archived stock action evidence is outside its scope")
     structured_financial = content.get("answer_validation_policy") == STRUCTURED_FINANCIAL_ANSWER_POLICY
     financial_answer = structured_financial or content.get("answer_validation_policy") == FINANCIAL_COMPARISON_ANSWER_POLICY
     if ((financial_answer and question_id != FINANCIAL_QUALITY)
@@ -1079,8 +1141,14 @@ def _validate_scoped_payload(
         comparisons = content["program_financial_comparisons"]
         refs = {item["ref"] for item in comparisons}
         visible = {item["ref"] for item in content["facts"] if item["status"] == "computed_relation"}
+        scoped_actions, direct_refs = set(), set()
+        if scoped_stock_action:
+            scoped_actions, direct_refs = _stock_action_scope(
+                content["stock_action_options"], content["action_options"], comparisons,
+                {answer["question_id"] for answer in content["prior_answers"]},
+            )
         if len(refs) != len(comparisons) or not refs <= visible or (
-            financial_action and not refs <= _financial_conclusion_refs(content["prior_answers"])
+            financial_action and not refs <= _financial_conclusion_refs(content["prior_answers"]) | direct_refs
         ):
             raise ValueError("archived financial comparison differs from its scoped facts")
     if "answer_issue" in content:
@@ -1113,6 +1181,10 @@ def _validate_scoped_payload(
             if position_schema.get("type") != "object" or set(references) != valid_refs:
                 raise ValueError("archived action schema differs from its prior answers")
             if action_format:
+                if scoped_stock_action:
+                    compatible = {"wait", "buy"} if position == "unheld" else {"hold", "reduce", "sell"}
+                    if set(fields["action"]["enum"]) != (scoped_actions & compatible) | {ACTION_INSUFFICIENT_BASIS}:
+                        raise ValueError("archived stock action schema changed the admitted options")
                 review_field = "review" if action_format in _STRUCTURED_ACTION_FORMATS else "change_condition"
                 expected_fields = {"action", "alternative_action", "answer_refs", "decision_reason", review_field}
                 if financial_action:
