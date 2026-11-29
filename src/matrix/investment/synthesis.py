@@ -56,8 +56,11 @@ STOCK_INTERPRETATION_ACTION_FORMAT = "grounded-v15"
 STOCK_ACTION_RATIONALE_FORMAT = "grounded-v16"
 INDEX_ACTION_RATIONALE_FORMAT = "grounded-v17"
 STOCK_PROGRAM_PRICING_FORMAT = "grounded-v18"
+INDEX_FEE_SCOPE_FORMAT = "grounded-v19"
+STOCK_PRICE_SCOPE_FORMAT = "grounded-v20"
+_INDEX_RATIONALE_ACTION_FORMATS = (INDEX_ACTION_RATIONALE_FORMAT, INDEX_FEE_SCOPE_FORMAT)
 _REASON_REPAIR_ACTION_FORMATS = (
-    STOCK_INTERPRETATION_ACTION_FORMAT, STOCK_ACTION_RATIONALE_FORMAT, STOCK_PROGRAM_PRICING_FORMAT,
+    STOCK_INTERPRETATION_ACTION_FORMAT, STOCK_ACTION_RATIONALE_FORMAT, STOCK_PROGRAM_PRICING_FORMAT, STOCK_PRICE_SCOPE_FORMAT,
 )
 _SCOPED_STOCK_ACTION_FORMATS = (SCOPED_STOCK_ACTION_FORMAT, *_REASON_REPAIR_ACTION_FORMATS)
 _FINANCIAL_COMPARISON_ACTION_FORMATS = (
@@ -65,7 +68,7 @@ _FINANCIAL_COMPARISON_ACTION_FORMATS = (
 )
 _INDEX_REVIEW_ACTION_FORMATS = (
     INDEX_REVIEW_ACTION_DECISION_FORMAT, POSITIONED_INDEX_REVIEW_ACTION_DECISION_FORMAT,
-    NO_GATE_INDEX_REVIEW_ACTION_DECISION_FORMAT, CURRENT_INDEX_REVIEW_ACTION_DECISION_FORMAT, INDEX_ACTION_RATIONALE_FORMAT,
+    NO_GATE_INDEX_REVIEW_ACTION_DECISION_FORMAT, CURRENT_INDEX_REVIEW_ACTION_DECISION_FORMAT, *_INDEX_RATIONALE_ACTION_FORMATS,
 )
 _DIRECTIONAL_STOCK_ACTION_FORMATS = (
     DIRECTIONAL_STOCK_REVIEW_ACTION_DECISION_FORMAT, PERIOD_SCOPED_STOCK_DECISION_FORMAT, SENTENCE_SCOPED_STOCK_DECISION_FORMAT,
@@ -343,6 +346,15 @@ _ACTION_SYSTEMS[INDEX_ACTION_RATIONALE_FORMAT] = (
 _ACTION_SYSTEMS[STOCK_PROGRAM_PRICING_FORMAT] = _ACTION_SYSTEMS[STOCK_ACTION_RATIONALE_FORMAT] + (
     "参考股价、条件估值区间和买入门槛由程序另行展示。可条件性权衡估值风险，"
     "不要在理由里复写价格与范围的比较，也不能将任何测算区间或参考价称作可执行价格、可买入区间或成交判断。"
+)
+_ACTION_SYSTEMS[INDEX_FEE_SCOPE_FORMAT] = _ACTION_SYSTEMS[INDEX_ACTION_RATIONALE_FORMAT] + (
+    "正常行动必须有备选；未持有选 wait 时备选为 buy，即使现在不能买。持有用 reduce 或 sell 作备选。"
+    "不假定用户的费用预算、可承受区间或交易费率。不能称费用合理、合适、可接受；"
+    "只解释已覆盖的费用影响与哪些交易成本尚未计入，并结合已核验的跟踪表现给判断。"
+)
+_ACTION_SYSTEMS[STOCK_PRICE_SCOPE_FORMAT] = _ACTION_SYSTEMS[STOCK_PROGRAM_PRICING_FORMAT] + (
+    "不要写当前价格或估值高于、低于、位于某个情景或区间。程序独立给出该关系，"
+    "判断用关键经营依据和风险解释为何值得承担或暂缓相应敞口。"
 )
 _REASON_REPAIR_SCHEMA = {
     "type": "object", "additionalProperties": False, "required": ["decision_reason"],
@@ -928,7 +940,7 @@ def _scope_batch(
             raise ResearchPrepareError("scope_mismatch")
         if action_format in _INDEX_REVIEW_ACTION_FORMATS and packet["method_id"] != "fund.equity_index":
             raise ResearchPrepareError("scope_mismatch")
-        if action_format == INDEX_ACTION_RATIONALE_FORMAT:
+        if action_format in _INDEX_RATIONALE_ACTION_FORMATS:
             content["fund_action_context"] = {
                 "reference_quote_available": bool(packet["price_ref"]),
                 "lookthrough_required": packet["instrument"].get("lookthrough_required") is True,
@@ -1234,7 +1246,7 @@ def _validate_scoped_payload(
     if "action_decision_format" in content and (question_id != ACTION_BATCH or auth["model"] != PRO_MODEL or
                                                  action_format not in ACTION_DECISION_FORMATS):
         raise ValueError("archived synthesis includes an unsupported action decision format")
-    if action_format == INDEX_ACTION_RATIONALE_FORMAT:
+    if action_format in _INDEX_RATIONALE_ACTION_FORMATS:
         context = content.get("fund_action_context")
         if (not isinstance(context, dict) or set(context) != {"reference_quote_available", "lookthrough_required"}
                 or any(type(item) is not bool for item in context.values())):
