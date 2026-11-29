@@ -50,13 +50,15 @@ PERIOD_SCOPED_STOCK_DECISION_FORMAT = "grounded-v9"
 SENTENCE_SCOPED_STOCK_DECISION_FORMAT = "grounded-v10"
 CITED_PERIOD_STOCK_DECISION_FORMAT = "grounded-v11"
 FINANCIAL_COMPARISON_ACTION_FORMAT = "grounded-v12"
+NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT = "grounded-v13"
+_FINANCIAL_COMPARISON_ACTION_FORMATS = (FINANCIAL_COMPARISON_ACTION_FORMAT, NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT)
 _INDEX_REVIEW_ACTION_FORMATS = (
     INDEX_REVIEW_ACTION_DECISION_FORMAT, POSITIONED_INDEX_REVIEW_ACTION_DECISION_FORMAT,
     NO_GATE_INDEX_REVIEW_ACTION_DECISION_FORMAT, CURRENT_INDEX_REVIEW_ACTION_DECISION_FORMAT,
 )
 _DIRECTIONAL_STOCK_ACTION_FORMATS = (
     DIRECTIONAL_STOCK_REVIEW_ACTION_DECISION_FORMAT, PERIOD_SCOPED_STOCK_DECISION_FORMAT, SENTENCE_SCOPED_STOCK_DECISION_FORMAT,
-    CITED_PERIOD_STOCK_DECISION_FORMAT, FINANCIAL_COMPARISON_ACTION_FORMAT,
+    CITED_PERIOD_STOCK_DECISION_FORMAT, *_FINANCIAL_COMPARISON_ACTION_FORMATS,
 )
 _STRUCTURED_ACTION_FORMATS = (
     STRUCTURED_ACTION_DECISION_FORMAT, CONTEXTUAL_ACTION_DECISION_FORMAT, *_INDEX_REVIEW_ACTION_FORMATS,
@@ -267,6 +269,9 @@ _ACTION_SYSTEMS[FINANCIAL_COMPARISON_ACTION_FORMAT] = _DIRECTIONAL_STOCK_REVIEW_
 ) + (
     "正常建议的 alternative_action 不得留空。未持有若选 wait，备选填写 buy，即使目前不满足入场条件；"
     "备选是比较对象，是否可执行仍由程序决定。"
+)
+_ACTION_SYSTEMS[NORMALIZED_FINANCIAL_COMPARISON_ACTION_FORMAT] = _ACTION_SYSTEMS[FINANCIAL_COMPARISON_ACTION_FORMAT] + (
+    "把该情景视为假设，不推断买入成本、未实现盈亏或能锁定收益。用未来敞口和机会成本解释建议。"
 )
 
 
@@ -727,7 +732,7 @@ def _scope_batch(
     content[key] = question_id
     financial_answer = (key == "batch_question_id" and question_id == FINANCIAL_QUALITY
                         and content["instrument"]["kind"] == "equity")
-    financial_action = action_format == FINANCIAL_COMPARISON_ACTION_FORMAT
+    financial_action = action_format in _FINANCIAL_COMPARISON_ACTION_FORMATS
     if financial_action and content["instrument"]["kind"] != "equity":
         raise ResearchPrepareError("scope_mismatch")
     financial_comparisons = _financial_comparisons(packet) if financial_answer or financial_action else []
@@ -1019,7 +1024,7 @@ def _validate_scoped_payload(
             if content["instrument"]["kind"] != "equity":
                 raise ValueError("archived stock comparison policy for a non-stock target")
             systems = tuple(system + _STOCK_ANSWER_SUFFIXES[policy] for system in systems)
-    financial_action = action_format == FINANCIAL_COMPARISON_ACTION_FORMAT
+    financial_action = action_format in _FINANCIAL_COMPARISON_ACTION_FORMATS
     financial_answer = content.get("answer_validation_policy") == FINANCIAL_COMPARISON_ANSWER_POLICY
     if ((financial_answer and question_id != FINANCIAL_QUALITY)
             or (financial_action and content["instrument"]["kind"] != "equity")):
