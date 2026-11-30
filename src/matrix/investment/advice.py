@@ -485,7 +485,19 @@ class AdviceInputs:
                 if any(item["model_id"] == "residual_income" and item["role"] == "primary" for item in eligible)
                 else "not_used_in_primary; do not infer forecast staleness or earnings revisions from a source URL or query date range"
             )
-        content["instrument"] = {key: packet["instrument"][key] for key in ("kind", "code", "name", "currency")}
+        instrument = packet["instrument"]
+        content["instrument"] = {key: instrument[key] for key in ("kind", "code", "name", "currency")}
+        fact_fields = ("ref", "kind", "key", "label", "display", "as_of", "period", "status", "basis", "text")
+        if instrument["kind"] == "equity" and instrument["market"] == "HKEX":
+            fact_fields += ("unit", "currency")
+            for key in ("market", "isin", "share_class", "issuer_counter", "reporting_currency", "fiscal_year_end"):
+                if instrument.get(key):
+                    content["instrument"][key] = instrument[key]
+            content["financial_basis"] = (
+                "行情和估值属于所选交易柜台。财报使用发行人报表币和实际财年，结论须注明单季或累计。"
+                "按事实的单位和口径区分普通股、ADS、基本或摊薄每股盈利、法定或调整后盈利，以及营运收入与主营业务收入。"
+                "跨币种比较只引用程序已换算的结果。若汇率、同口径期间或预测每股单位缺失，仅说明对应结论受限。"
+            )
         if research_focus:
             content["research_focus"] = research_focus
         content["questions"] = [item for item in packet["questions"] if item["owner"] == "model"]
@@ -507,9 +519,8 @@ class AdviceInputs:
                                   if item["kind"] in ("price_comparison", "method_disagreement"))
         program_price_refs.update(ref for item in packet["assessments"] for ref in item["refs"])
         content["facts"] = [
-            {key: item[key] for key in (
-                "ref", "kind", "key", "label", "display", "as_of", "period", "status", "basis", "text",
-            )} for item in packet["facts"] if item["status"] != "not_applicable" and item["ref"] not in program_price_refs
+            {key: item[key] for key in fact_fields if key in item}
+            for item in packet["facts"] if item["status"] != "not_applicable" and item["ref"] not in program_price_refs
             and item["kind"] != "evidence"
             and not item["key"].startswith(("pe_history_", "pb_history_", "peer_snapshot_", "target_to_peer_"))
             and item["key"] not in ("market_pe_reference", "market_pb_reference")

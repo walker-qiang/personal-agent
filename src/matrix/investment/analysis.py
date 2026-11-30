@@ -62,6 +62,11 @@ def _validate_advice_scope(context: dict[str, Any], advice: AdviceInputs) -> Non
         if (observation["instrument_id"] != instrument["instrument_id"]
                 or not set(observation["evidence_refs"]) <= sources.keys()):
             raise AdviceAdmissionError("scope_mismatch")
+        if (instrument["kind"] == "equity" and instrument["market"] == "HKEX"
+                and observation["field"] in ("market_price", "hk_counter_close")
+                and (observation.get("currency") != instrument["currency"]
+                     or observation["unit"] != "currency_per_share")):
+            raise AdviceAdmissionError("scope_mismatch")
         known.add(observation["observation_id"])
     valuation = context.get("valuation") or {}
     for owner in [valuation.get("policy") or {}, *valuation.get("rules", [])]:
@@ -211,17 +216,19 @@ def _validate_temporal_context(context: dict[str, Any]) -> None:
     if window["frozen_at"] is None or window["as_of"] != context["as_of"]:
         raise ValueError("analysis requires one frozen valuation cutoff")
     sources = {item["evidence_id"]: item for item in context["evidence"]}
+    cutoff = _timestamp(context["as_of"])
     for evidence in sources.values():
         received = _timestamp(evidence["retrieved_at"])
+        published = _timestamp(evidence["published_at"]) if evidence["published_at"] else None
         if (
             received > _timestamp(window["frozen_at"])
             or (window["mode"] == "current" and received < _timestamp(window["started_at"]))
-            or (evidence["published_at"] is not None and _timestamp(evidence["published_at"]) > received)
+            or (published is not None and published > min(received, cutoff))
         ):
             raise ValueError("evidence lies outside its collection snapshot")
     for value in context["observations"]:
         observed = _timestamp(value["as_of"])
-        if observed > _timestamp(context["as_of"]) or any(
+        if observed > cutoff or any(
             ref not in sources or observed > _timestamp(sources[ref]["retrieved_at"])
             for ref in value["evidence_refs"]
         ):
@@ -252,7 +259,7 @@ def _validate_valuation(context: dict[str, Any]) -> None:
     instrument = context["instrument"]
     if instrument["kind"] != "equity":
         raise ValueError("company valuation policies cannot substitute for fund analysis")
-    prefix = {"SHSE":"sh","SZSE":"sz"}.get(instrument["market"], "")
+    prefix = {"SHSE": "sh", "SZSE": "sz", "HKEX": "hk"}.get(instrument["market"], "")
     target = (instrument["market"], instrument["code"].lower().removeprefix(prefix))
     policy = data["policy"]
     allowed = {target}
@@ -274,8 +281,9 @@ def _validate_valuation(context: dict[str, Any]) -> None:
     ids = set()
     for rule in rules:
         key = (rule["profile"], rule["currency"])
-        if key in profiles or rule["rule_id"] in ids or rule["currency"] != instrument["currency"]:
-            raise ValueError("shared valuation rules are ambiguous or use another currency")
+        if (key in profiles or rule["rule_id"] in ids or rule["currency"] != instrument["currency"]
+                or instrument["market"] not in rule.get("markets", ["SHSE", "SZSE"])):
+            raise ValueError("shared valuation rules must have a unique profile for the target market and currency")
         profiles.add(key)
         ids.add(rule["rule_id"])
     for observation in context["observations"]:
@@ -450,6 +458,10 @@ class AnalysisInputs:
             ],
             "source_excerpts": data["excerpts"],
         }
+        if data["instrument"]["kind"] == "equity" and data["instrument"]["market"] == "HKEX":
+            for key in ("isin", "share_class", "issuer_counter", "reporting_currency", "fiscal_year_end"):
+                if data["instrument"].get(key):
+                    content["instrument"][key] = data["instrument"][key]
         if data.get("valuation") is not None:
             content["valuation"] = {
                 "policy": data["valuation"]["policy"],

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import date
 from difflib import SequenceMatcher
 import hashlib
 import json
@@ -942,6 +943,21 @@ def _scoped_facts(content: dict[str, Any], packet: dict[str, Any], refs: set[str
     return visible_refs
 
 
+def _comparable_fiscal_periods(current: dict[str, Any], prior: dict[str, Any]) -> bool:
+    if any(p["kind"] != "single_period" or not p["start"] or not p["end"] for p in (current, prior)):
+        return False
+    # FactPeriod dates have already passed the shared schema's date validation.
+    start, end = (date.fromisoformat(current[key]) for key in ("start", "end"))
+    previous_start, previous_end = (date.fromisoformat(prior[key]) for key in ("start", "end"))
+    return (
+        start <= end and previous_start <= previous_end
+        and (end.year, end.month, end.day) < (start.year + 1, start.month, start.day)
+        and start.year == previous_start.year + 1 and end.year == previous_end.year + 1
+        and (start.month, start.day) == (previous_start.month, previous_start.day)
+        and (end.month, end.day) == (previous_end.month, previous_end.day)
+    )
+
+
 def _financial_comparisons(packet: dict[str, Any]) -> list[dict[str, Any]]:
     """Expose the program's relation and its operands without inferring a period from a filing."""
     by_ref = {fact["ref"]: fact for fact in packet["facts"]}
@@ -950,9 +966,7 @@ def _financial_comparisons(packet: dict[str, Any]) -> list[dict[str, Any]]:
         if relation["kind"] != "comparable_change":
             continue
         current, prior = (by_ref[relation[key]] for key in ("left_ref", "right_ref"))
-        if not all(period["kind"] == "single_period" and period["end"]
-                   and (period["start"] or "").endswith("-01-01")
-                   for period in (current["period"], prior["period"])):
+        if not _comparable_fiscal_periods(current["period"], prior["period"]):
             continue
         comparisons.append({
             "ref": relation["fact_ref"],
