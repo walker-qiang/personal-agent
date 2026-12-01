@@ -1,7 +1,7 @@
 # 投资研究核心契约
 
-当前配套 OS 引擎为 `research-method-driven-v28`，公司方法 `equity.company` 版本 `17`，
-建议协议为 `investment-advice-v6`。本文说明现行消费与传输边界；早期阶段未启用模型、
+当前配套 OS 引擎为 `research-method-driven-v40`，公司方法 `equity.company` 版本 `18`，
+建议协议为 `investment-advice-v6`、追加校验 `advice-validation-v9`。本文说明现行消费与传输边界；早期阶段未启用模型、
 未接入 App 的记录不再作为当前能力说明。代码接入与构建不证明本机安装包已更新。
 
 ## 所有权与可信握手
@@ -89,7 +89,7 @@ OS 标记行动暂缓时，模型只回答有依据的问题，`unheld` 和 `hel
 OS 严格解析并校验引用、行动依赖及买入约束。没有合格建议时保留事实与诊断，不修补字符
 或自动付费修复。协议通过不证明推理正确，`usefulness_accepted=false` 不因技术恢复改为通过。
 
-## 方法角色与 v28 适用性
+## 方法角色与 v40 适用性
 
 程序提供 `role`、`decision_use`、估值条件与必要局限。非金融主方法为满足自身条件的
 剩余收益，或观察盈利能力维持情景；零增长盈利收益率、DDM、历史倍数和现金诊断不能
