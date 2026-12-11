@@ -88,7 +88,7 @@ DEFAULT_RAG_ALLOWED_DIRS = (
     "20-资料",
     "21-知识",
     "30-项目",
-    "31-技能",
+    "31-AI技能",
 )
 
 # Image generation models
@@ -264,7 +264,7 @@ def load_config() -> AgentConfig:
         skills_base_path = Path(skills_base_raw).expanduser()
         skills_base_dir = skills_base_path if skills_base_path.is_absolute() else root / skills_base_path
     else:
-        skills_base_dir = root / ".." / "personal-assets" / "31-技能"
+        skills_base_dir = root / ".." / "personal-assets" / "31-AI技能"
 
     host, port = load_bind_addr()
     provider = os.environ.get(ENV_AGENT_PROVIDER, "deepseek").strip().lower() or "deepseek"
