@@ -13,7 +13,7 @@ Application/Adapter 层可从配置的 `personal-assets` 路径只读加载 Skil
 
 当前另有由 OS 授权的 `matrix.investment.synthesis` 子进程入口。它消费 Go 内核准备的
 冻结事实和版本化建议契约，只负责一次模型综合传输，不把研究方法、计算和写入职责
-放入通用 Runtime。2026-12-01 源码基线为 OS `7bdebdb`（内核 v40、方法 18）、Agent `9262438`。
+放入通用 Runtime。2026-12-11 源码基线为 OS `6453d60`（内核 v40、方法 18）、Agent `90c62fd`，两仓均与 `origin/master` 一致。
 
 ## 整体架构
 
